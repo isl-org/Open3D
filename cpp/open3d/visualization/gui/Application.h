@@ -1,7 +1,7 @@
 // ----------------------------------------------------------------------------
 // -                        Open3D: www.open3d.org                            -
 // ----------------------------------------------------------------------------
-// Copyright (c) 2018-2024 www.open3d.org
+// Copyright (c) 2018-2026 www.open3d.org
 // SPDX-License-Identifier: MIT
 // ----------------------------------------------------------------------------
 
@@ -64,7 +64,7 @@ public:
     /// Closes all the windows, which exits as a result
     void Quit();
 
-    /// Runs \param f in a separate thread. Do NOT call UI functions in
+    /// Runs \p f in a separate thread. Do NOT call UI functions in
     /// \p f; if you have a long running function that needs to call UI
     /// functions (e.g. updating a progress bar), have your function call
     /// PostToMainThread() with code that will do the UI (note: your function

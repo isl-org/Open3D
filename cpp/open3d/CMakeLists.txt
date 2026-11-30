@@ -57,6 +57,17 @@ configure_file("${PROJECT_SOURCE_DIR}/cpp/open3d/Open3DConfig.h.in"
                "${PROJECT_SOURCE_DIR}/cpp/open3d/Open3DConfig.h")
 
 
+if(ENABLE_SANITIZER)
+    message(STATUS "Enabling sanitizer: ${ENABLE_SANITIZER}")
+    if(MSVC)
+        add_compile_options(/fsanitize=${ENABLE_SANITIZER})
+        add_link_options(/fsanitize=${ENABLE_SANITIZER})
+    else()
+        add_compile_options(-fsanitize=${ENABLE_SANITIZER} -fno-omit-frame-pointer -g)
+        add_link_options(-fsanitize=${ENABLE_SANITIZER})
+    endif()
+endif()
+
 add_library(Open3D)
 
 add_subdirectory(camera)
@@ -135,12 +146,45 @@ open3d_show_and_abort_on_warning(Open3D)
 open3d_set_global_properties(Open3D)
 open3d_set_open3d_lib_properties(Open3D)
 open3d_link_3rdparty_libraries(Open3D)
+if (NOT BUILD_FILAMENT_FROM_SOURCE AND UNIX AND NOT APPLE AND
+    NOT FILAMENT_USE_STATIC_LIBCXX_STDABI AND CPP_LIBRARY AND CPPABI_LIBRARY)
+    target_link_libraries(Open3D INTERFACE ${CPP_LIBRARY} ${CPPABI_LIBRARY})
+endif()
 
-# GLX (X11) and EGL (Wayland) are needed by the OpenGL compute backend for
-# Gaussian splatting.  The context class detects the display server at runtime
-# and uses GLX on X11, EGL on Wayland.
+if (BUILD_SYCL_MODULE)
+    # parallel linking to speed up SYCL link time code generation
+    cmake_host_system_information(RESULT NUM_CORES QUERY NUMBER_OF_PHYSICAL_CORES)
+    target_link_options(Open3D PRIVATE -fsycl-max-parallel-link-jobs=${NUM_CORES})
+endif()
+# Switch linker to lld for clang and gcc, if lld is available
+if (CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    find_program(LLD_PROGRAM lld)
+    if (LLD_PROGRAM)
+        target_link_options(Open3D PRIVATE -fuse-ld=lld)
+    endif()
+endif()
+if (BUILD_SYCL_MODULE AND NOT BUILD_SHARED_LIBS)
+    # Static libraries do not perform the SYCL device link step themselves.
+    # Propagate the SYCL link target so final executables link with -fsycl and
+    # bundle device images from Open3D object files.
+    target_link_libraries(Open3D INTERFACE Open3D::3rdparty_sycl)
+    target_link_options(Open3D INTERFACE
+        $<$<AND:$<CXX_COMPILER_ID:IntelLLVM>,$<NOT:$<LINK_LANGUAGE:ISPC>>>:-fsycl -fsycl-targets=${OPEN3D_SYCL_TARGETS}>)
+    if (OPEN3D_SYCL_TARGET_BACKEND_OPTIONS)
+        target_link_options(Open3D INTERFACE
+            $<$<AND:$<CXX_COMPILER_ID:IntelLLVM>,$<NOT:$<LINK_LANGUAGE:ISPC>>>:-Xs ${OPEN3D_SYCL_TARGET_BACKEND_OPTIONS}>)
+    endif()
+endif()
+
+# GLX: All rendering, since GaussianSplatting interop with filament requires it.
+# Vulkan: GS compute.
+# EGL: Legacy offscreen rendering.
 if (NOT APPLE)
-    find_package(OpenGL COMPONENTS EGL)
+    if (UNIX AND NOT APPLE)
+        find_package(OpenGL COMPONENTS EGL REQUIRED)
+    else()
+        find_package(OpenGL COMPONENTS EGL)
+    endif()
     if (OpenGL_EGL_FOUND)
         target_link_libraries(Open3D PRIVATE OpenGL::EGL)
     endif()
@@ -149,7 +193,6 @@ if (NOT APPLE)
         target_link_libraries(Open3D PRIVATE X11::X11)
     endif()
 endif()
-
 
 # If we are building a STATIC_LIBRARY, hide symbols coming from 3rd party static
 # libraries that are not hidden during compilation. Don't propagate beyond
@@ -165,7 +208,7 @@ include(CMakePackageConfigHelpers)
 configure_package_config_file(Open3DConfig.cmake.in
                               "${PROJECT_BINARY_DIR}${CMAKE_FILES_DIRECTORY}/Open3DConfig.cmake"
                               INSTALL_DESTINATION ${Open3D_INSTALL_CMAKE_DIR}
-                              PATH_VARS Open3D_INSTALL_INCLUDE_DIR
+                              PATH_VARS Open3D_INSTALL_INCLUDE_DIR Open3D_INSTALL_RESOURCE_DIR
                               NO_CHECK_REQUIRED_COMPONENTS_MACRO
 )
 
@@ -186,6 +229,14 @@ install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
     FILES_MATCHING
         PATTERN "*.h"
         PATTERN "*.cuh"
+)
+
+# Ship the C++ agent skill so AI coding agents can discover the API offline.
+# Symlink or copy to your project's .github/skills/ to activate it.
+install(DIRECTORY "${PROJECT_SOURCE_DIR}/docs/agent_skills/open3d-cpp"
+    DESTINATION "${Open3D_INSTALL_RESOURCE_DIR}/Open3D/agent_skills"
+    COMPONENT dev
+    FILES_MATCHING PATTERN "*.md"
 )
 
 # Install the Open3DConfig.cmake and Open3DConfigVersion.cmake

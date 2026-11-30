@@ -1,7 +1,7 @@
 // ----------------------------------------------------------------------------
 // -                        Open3D: www.open3d.org                            -
 // ----------------------------------------------------------------------------
-// Copyright (c) 2018-2024 www.open3d.org
+// Copyright (c) 2018-2026 www.open3d.org
 // SPDX-License-Identifier: MIT
 // ----------------------------------------------------------------------------
 
@@ -22,12 +22,12 @@
 #endif  // _MSC_VER
 
 #include <cstddef>  // <filament/Engine> recursive includes needs this, std::size_t especially
+#include <cstdint>
 
 #include "open3d/utility/FileSystem.h"
 #include "open3d/visualization/rendering/filament/FilamentResourceManager.h"
 #if !defined(__APPLE__)
-#include "open3d/visualization/rendering/gaussian_splat/GaussianSplatOpenGLContext.h"
-#include "open3d/visualization/rendering/gaussian_splat/GaussianSplatVulkanInteropContext.h"
+#include "open3d/visualization/rendering/gaussian_splat/GaussianSplatVulkanContext.h"
 #endif
 
 namespace open3d {
@@ -79,11 +79,10 @@ EngineInstance::~EngineInstance() {
     engine_ = nullptr;
 
 #if !defined(__APPLE__)
-    GaussianSplatOpenGLContext::GetInstance().Shutdown();
-    GaussianSplatVulkanInteropContext::GetInstance().Shutdown();
-    // The GLX context handle is now destroyed; clear the cached pointer so
-    // that the next EngineInstance creation re-initialises the compute
-    // context and passes a fresh handle to Filament's Engine::create().
+    // Shutdown must happen AFTER Engine::destroy() because Filament does
+    // NOT destroy a shared VkDevice (VulkanPlatform::terminate() guards
+    // with mSharedContext).  The device is owned by Open3D.
+    GaussianSplatVulkanContext::GetInstance().Shutdown();
     shared_context_ = nullptr;
 #endif
 }
@@ -115,52 +114,27 @@ EngineInstance::EngineInstance() {
     }
 
 #if !defined(__APPLE__)
-    // Filament's DEFAULT backend on Windows and Linux resolves to Vulkan (or
-    // the Vulkan D3D12 emulation layer on Windows), which conflicts with our
-    // OpenGL-based compute context sharing for Gaussian splatting.  Filament
-    // only supports zero copy buffer sharing on Metal and OpenGL. Also, on
-    // Windows, Vulkan sometimes defaults to the D3D12 emulated Vulkan GPU,
-    // which does not support triple buffering and causes a crash at startup.
-    // Force OpenGL unconditionally.
+    // Default to VULKAN on Linux/Windows now that the GS compute pipeline
+    // runs on the same VkDevice (no GL interop needed).  Use
+    // RenderingType::kOpenGL for a legacy OpenGL-only path (GS disabled).
     if (backend == filament::backend::Backend::DEFAULT) {
-        backend = filament::backend::Backend::OPENGL;
+        backend = filament::backend::Backend::VULKAN;
     }
 
-    // Initialise the Vulkan interop context BEFORE the GL context so that
-    // Vulkan device memory allocations and exported FDs are ready for the
-    // GL EXT_memory_object import calls made during PrepareOutputTextures().
-    // Failure is non-fatal: the Vulkan backend will fall back gracefully.
-    {
-        auto& vk_ctx = GaussianSplatVulkanInteropContext::GetInstance();
-        if (!vk_ctx.IsValid()) {
-            if (!vk_ctx.Initialize()) {
-                utility::LogWarning(
-                        "EngineInstance: Vulkan interop context init failed: "
-                        "{}",
-                        vk_ctx.GetLastError());
+    if (backend == filament::backend::Backend::VULKAN) {
+        auto& vk_ctx = GaussianSplatVulkanContext::GetInstance();
+        if (!vk_ctx.IsValid() && !vk_ctx.Initialize()) {
+            utility::LogWarning(
+                    "EngineInstance: Vulkan context init failed: {}",
+                    vk_ctx.GetLastError());
+        }
+        if (vk_ctx.IsValid()) {
+            if (vk_ctx.IsSoftwareDevice()) {
+                utility::LogInfo(
+                        "EngineInstance: Vulkan software device detected; "
+                        "using Filament's Vulkan backend");
             }
-        }
-    }
-
-    // On Linux (X11/XWayland via GLX) and Windows (WGL), create our compute
-    // GL context BEFORE the Filament engine so we can pass it as the
-    // sharedGLContext. Filament then creates its own context sharing our GL
-    // namespace, enabling zero-copy texture import() between the two
-    // contexts. This must happen before Engine::create() because GLX/WGL
-    // sharing can only be established at context creation time.
-    if ((backend == filament::backend::Backend::OPENGL ||
-         backend == filament::backend::Backend::DEFAULT) &&
-        !shared_context_) {
-        auto& gl_ctx = GaussianSplatOpenGLContext::GetInstance();
-        if (!gl_ctx.IsValid()) {
-            gl_ctx.InitializeStandalone();
-        }
-        if (gl_ctx.IsValid()) {
-            shared_context_ = gl_ctx.GetNativeContext();
-            utility::LogDebug(
-                    "EngineInstance: passing GS compute context to Filament "
-                    "as sharedGLContext ({:p}).",
-                    shared_context_);
+            shared_context_ = vk_ctx.GetVulkanSharedContext();
         }
     }
 #endif

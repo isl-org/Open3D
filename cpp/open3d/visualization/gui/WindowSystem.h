@@ -1,11 +1,13 @@
 // ----------------------------------------------------------------------------
 // -                        Open3D: www.open3d.org                            -
 // ----------------------------------------------------------------------------
-// Copyright (c) 2018-2024 www.open3d.org
+// Copyright (c) 2018-2026 www.open3d.org
 // SPDX-License-Identifier: MIT
 // ----------------------------------------------------------------------------
 
 #pragma once
+
+#include <string>
 
 #include "open3d/visualization/gui/Gui.h"
 
@@ -94,6 +96,11 @@ public:
     /// The default implementation is a no-op for window systems that do not
     /// support the clipboard.
     virtual void SetClipboardText(OSWindow w, const char* text) {}
+
+    /// Gets text from the system clipboard.
+    /// The default implementation returns an empty string for window systems
+    /// that do not support the clipboard.
+    virtual std::string GetClipboardText(OSWindow w) { return ""; }
 };
 
 }  // namespace gui

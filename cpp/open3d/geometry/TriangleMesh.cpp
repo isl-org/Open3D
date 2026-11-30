@@ -1,11 +1,15 @@
 // ----------------------------------------------------------------------------
 // -                        Open3D: www.open3d.org                            -
 // ----------------------------------------------------------------------------
-// Copyright (c) 2018-2024 www.open3d.org
+// Copyright (c) 2018-2026 www.open3d.org
 // SPDX-License-Identifier: MIT
 // ----------------------------------------------------------------------------
 
 #include "open3d/geometry/TriangleMesh.h"
+
+#include <tbb/concurrent_vector.h>
+#include <tbb/parallel_for.h>
+#include <tbb/parallel_reduce.h>
 
 #include <Eigen/Dense>
 #include <numeric>
@@ -17,6 +21,7 @@
 #include "open3d/geometry/KDTreeFlann.h"
 #include "open3d/geometry/PointCloud.h"
 #include "open3d/geometry/Qhull.h"
+#include "open3d/geometry/Smoothing.h"
 #include "open3d/utility/Logging.h"
 #include "open3d/utility/Parallel.h"
 #include "open3d/utility/Random.h"
@@ -118,6 +123,8 @@ TriangleMesh &TriangleMesh::ComputeTriangleNormals(
     triangle_normals_.resize(triangles_.size());
     for (size_t i = 0; i < triangles_.size(); i++) {
         auto &triangle = triangles_[i];
+        detail::AssertTriangleIndicesInRange(
+                triangle, static_cast<int64_t>(vertices_.size()));
         Eigen::Vector3d v01 = vertices_[triangle(1)] - vertices_[triangle(0)];
         Eigen::Vector3d v02 = vertices_[triangle(2)] - vertices_[triangle(0)];
         triangle_normals_[i] = v01.cross(v02);
@@ -135,6 +142,8 @@ TriangleMesh &TriangleMesh::ComputeVertexNormals(bool normalized /* = true*/) {
               Eigen::Vector3d::Zero());
     for (size_t i = 0; i < triangles_.size(); i++) {
         auto &triangle = triangles_[i];
+        detail::AssertTriangleIndicesInRange(
+                triangle, static_cast<int64_t>(vertices_.size()));
         vertex_normals_[triangle(0)] += triangle_normals_[i];
         vertex_normals_[triangle(1)] += triangle_normals_[i];
         vertex_normals_[triangle(2)] += triangle_normals_[i];
@@ -149,6 +158,8 @@ TriangleMesh &TriangleMesh::ComputeAdjacencyList() {
     adjacency_list_.clear();
     adjacency_list_.resize(vertices_.size());
     for (const auto &triangle : triangles_) {
+        detail::AssertTriangleIndicesInRange(
+                triangle, static_cast<int64_t>(vertices_.size()));
         adjacency_list_[triangle(0)].insert(triangle(1));
         adjacency_list_[triangle(0)].insert(triangle(2));
         adjacency_list_[triangle(1)].insert(triangle(0));
@@ -296,58 +307,6 @@ std::shared_ptr<TriangleMesh> TriangleMesh::FilterSmoothSimple(
     return mesh;
 }
 
-void TriangleMesh::FilterSmoothLaplacianHelper(
-        std::shared_ptr<TriangleMesh> &mesh,
-        const std::vector<Eigen::Vector3d> &prev_vertices,
-        const std::vector<Eigen::Vector3d> &prev_vertex_normals,
-        const std::vector<Eigen::Vector3d> &prev_vertex_colors,
-        const std::vector<std::unordered_set<int>> &adjacency_list,
-        double lambda_filter,
-        bool filter_vertex,
-        bool filter_normal,
-        bool filter_color) const {
-    for (size_t vidx = 0; vidx < mesh->vertices_.size(); ++vidx) {
-        Eigen::Vector3d vertex_sum(0, 0, 0);
-        Eigen::Vector3d normal_sum(0, 0, 0);
-        Eigen::Vector3d color_sum(0, 0, 0);
-        double total_weight = 0;
-        for (int nbidx : mesh->adjacency_list_[vidx]) {
-            auto diff = prev_vertices[vidx] - prev_vertices[nbidx];
-            double dist = diff.norm();
-            double weight = 1. / (dist + 1e-12);
-            total_weight += weight;
-
-            if (filter_vertex) {
-                vertex_sum += weight * prev_vertices[nbidx];
-            }
-            if (filter_normal) {
-                normal_sum += weight * prev_vertex_normals[nbidx];
-            }
-            if (filter_color) {
-                color_sum += weight * prev_vertex_colors[nbidx];
-            }
-        }
-
-        if (filter_vertex) {
-            mesh->vertices_[vidx] = prev_vertices[vidx] +
-                                    lambda_filter * (vertex_sum / total_weight -
-                                                     prev_vertices[vidx]);
-        }
-        if (filter_normal) {
-            mesh->vertex_normals_[vidx] =
-                    prev_vertex_normals[vidx] +
-                    lambda_filter * (normal_sum / total_weight -
-                                     prev_vertex_normals[vidx]);
-        }
-        if (filter_color) {
-            mesh->vertex_colors_[vidx] =
-                    prev_vertex_colors[vidx] +
-                    lambda_filter * (color_sum / total_weight -
-                                     prev_vertex_colors[vidx]);
-        }
-    }
-}
-
 std::shared_ptr<TriangleMesh> TriangleMesh::FilterSmoothLaplacian(
         int number_of_iterations,
         double lambda_filter,
@@ -375,11 +334,35 @@ std::shared_ptr<TriangleMesh> TriangleMesh::FilterSmoothLaplacian(
         mesh->ComputeAdjacencyList();
     }
 
+    const auto for_each_neighbor = [&mesh](int vidx, const auto &fn) {
+        for (int nbidx : mesh->adjacency_list_[vidx]) {
+            fn(nbidx);
+        }
+    };
+    const auto inverse_distance_weight =
+            [](int vidx, int nbidx,
+               const std::vector<Eigen::Vector3d> &positions) {
+                const double distance =
+                        (positions[vidx] - positions[nbidx]).norm();
+                return 1.0 / (distance + 1e-12);
+            };
+
     for (int iter = 0; iter < number_of_iterations; ++iter) {
-        FilterSmoothLaplacianHelper(mesh, prev_vertices, prev_vertex_normals,
-                                    prev_vertex_colors, mesh->adjacency_list_,
-                                    lambda_filter, filter_vertex, filter_normal,
-                                    filter_color);
+        if (filter_vertex) {
+            smoothing::ApplyIndexedLaplacianUpdate(
+                    prev_vertices, prev_vertices, mesh->vertices_,
+                    lambda_filter, for_each_neighbor, inverse_distance_weight);
+        }
+        if (filter_normal) {
+            smoothing::ApplyIndexedLaplacianUpdate(
+                    prev_vertices, prev_vertex_normals, mesh->vertex_normals_,
+                    lambda_filter, for_each_neighbor, inverse_distance_weight);
+        }
+        if (filter_color) {
+            smoothing::ApplyIndexedLaplacianUpdate(
+                    prev_vertices, prev_vertex_colors, mesh->vertex_colors_,
+                    lambda_filter, for_each_neighbor, inverse_distance_weight);
+        }
         if (iter < number_of_iterations - 1) {
             std::swap(mesh->vertices_, prev_vertices);
             std::swap(mesh->vertex_normals_, prev_vertex_normals);
@@ -416,18 +399,43 @@ std::shared_ptr<TriangleMesh> TriangleMesh::FilterSmoothTaubin(
     if (!mesh->HasAdjacencyList()) {
         mesh->ComputeAdjacencyList();
     }
+
+    const auto for_each_neighbor = [&mesh](int vidx, const auto &fn) {
+        for (int nbidx : mesh->adjacency_list_[vidx]) {
+            fn(nbidx);
+        }
+    };
+    const auto inverse_distance_weight =
+            [](int vidx, int nbidx,
+               const std::vector<Eigen::Vector3d> &positions) {
+                const double distance =
+                        (positions[vidx] - positions[nbidx]).norm();
+                return 1.0 / (distance + 1e-12);
+            };
+    const auto apply_laplacian_pass = [&](double factor) {
+        if (filter_vertex) {
+            smoothing::ApplyIndexedLaplacianUpdate(
+                    prev_vertices, prev_vertices, mesh->vertices_, factor,
+                    for_each_neighbor, inverse_distance_weight);
+        }
+        if (filter_normal) {
+            smoothing::ApplyIndexedLaplacianUpdate(
+                    prev_vertices, prev_vertex_normals, mesh->vertex_normals_,
+                    factor, for_each_neighbor, inverse_distance_weight);
+        }
+        if (filter_color) {
+            smoothing::ApplyIndexedLaplacianUpdate(
+                    prev_vertices, prev_vertex_colors, mesh->vertex_colors_,
+                    factor, for_each_neighbor, inverse_distance_weight);
+        }
+    };
+
     for (int iter = 0; iter < number_of_iterations; ++iter) {
-        FilterSmoothLaplacianHelper(mesh, prev_vertices, prev_vertex_normals,
-                                    prev_vertex_colors, mesh->adjacency_list_,
-                                    lambda_filter, filter_vertex, filter_normal,
-                                    filter_color);
+        apply_laplacian_pass(lambda_filter);
         std::swap(mesh->vertices_, prev_vertices);
         std::swap(mesh->vertex_normals_, prev_vertex_normals);
         std::swap(mesh->vertex_colors_, prev_vertex_colors);
-        FilterSmoothLaplacianHelper(mesh, prev_vertices, prev_vertex_normals,
-                                    prev_vertex_colors, mesh->adjacency_list_,
-                                    mu, filter_vertex, filter_normal,
-                                    filter_color);
+        apply_laplacian_pass(mu);
         if (iter < number_of_iterations - 1) {
             std::swap(mesh->vertices_, prev_vertices);
             std::swap(mesh->vertex_normals_, prev_vertex_normals);
@@ -471,6 +479,8 @@ std::shared_ptr<PointCloud> TriangleMesh::SamplePointsUniformlyImpl(
         double c = std::sqrt(r1) * r2;
         size_t tidx = triangle_index_generator();
         const Eigen::Vector3i &triangle = triangles_[tidx];
+        detail::AssertTriangleIndicesInRange(
+                triangle, static_cast<int64_t>(vertices_.size()));
         pcd->points_[point_idx] = a * vertices_[triangle(0)] +
                                   b * vertices_[triangle(1)] +
                                   c * vertices_[triangle(2)];
@@ -588,10 +598,11 @@ std::shared_ptr<PointCloud> TriangleMesh::SamplePointsPoissonDisk(
         return std::pow(1 - d / r_max, alpha);
     };
 
+    std::vector<int> nbs;
+    std::vector<double> dists2;
+
     auto ComputePointWeight = [&](int pidx0) {
-        std::vector<int> nbs;
-        std::vector<double> dists2;
-        kdtree.SearchRadius(pcl->points_[pidx0], r_max, nbs, dists2);
+        kdtree.SearchRadius(pcl->points_[pidx0], r_max, nbs, dists2, false);
         double weight = 0;
         for (size_t nbidx = 0; nbidx < nbs.size(); ++nbidx) {
             int pidx1 = nbs[nbidx];
@@ -635,12 +646,17 @@ std::shared_ptr<PointCloud> TriangleMesh::SamplePointsPoissonDisk(
         deleted[pidx] = true;
         current_number_of_points--;
 
-        // update weights
-        std::vector<int> nbs;
-        std::vector<double> dists2;
-        kdtree.SearchRadius(pcl->points_[pidx], r_max, nbs, dists2);
-        for (int nb : nbs) {
-            ComputePointWeight(nb);
+        // update weights: subtract the contribution of the deleted point from
+        // its neighbors instead of recomputing each neighbor's weight from
+        // scratch (which would require an additional KD-tree query per
+        // neighbor). This matches the reference algorithm in the paper.
+        kdtree.SearchRadius(pcl->points_[pidx], r_max, nbs, dists2, false);
+        for (size_t nbidx = 0; nbidx < nbs.size(); ++nbidx) {
+            int nb = nbs[nbidx];
+            if (deleted[nb] || nb == pidx) {
+                continue;
+            }
+            weights[nb] -= WeightFcn(dists2[nbidx]);
             queue.push(QueueEntry(nb, weights[nb]));
         }
     }
@@ -702,6 +718,8 @@ TriangleMesh &TriangleMesh::RemoveDuplicatedVertices() {
     if (has_vert_color) vertex_colors_.resize(k);
     if (k < old_vertex_num) {
         for (auto &triangle : triangles_) {
+            detail::AssertTriangleIndicesInRange(
+                    triangle, static_cast<int64_t>(old_vertex_num));
             triangle(0) = index_old_to_new[triangle(0)];
             triangle(1) = index_old_to_new[triangle(1)];
             triangle(2) = index_old_to_new[triangle(2)];
@@ -772,6 +790,8 @@ TriangleMesh &TriangleMesh::RemoveDuplicatedTriangles() {
 TriangleMesh &TriangleMesh::RemoveUnreferencedVertices() {
     std::vector<bool> vertex_has_reference(vertices_.size(), false);
     for (const auto &triangle : triangles_) {
+        detail::AssertTriangleIndicesInRange(
+                triangle, static_cast<int64_t>(vertices_.size()));
         vertex_has_reference[triangle(0)] = true;
         vertex_has_reference[triangle(1)] = true;
         vertex_has_reference[triangle(2)] = true;
@@ -923,17 +943,22 @@ TriangleMesh &TriangleMesh::RemoveNonManifoldEdges() {
 }
 
 TriangleMesh &TriangleMesh::MergeCloseVertices(double eps) {
+    const int64_t old_vertex_count = static_cast<int64_t>(vertices_.size());
     KDTreeFlann kdtree(*this);
     // precompute all neighbours
     utility::LogDebug("Precompute Neighbours");
     std::vector<std::vector<int>> nbs(vertices_.size());
-#pragma omp parallel for schedule(static) \
-        num_threads(utility::EstimateMaxThreads())
-    for (int idx = 0; idx < int(vertices_.size()); ++idx) {
-        std::vector<double> dists2;
-        kdtree.SearchRadius(vertices_[idx], eps, nbs[idx], dists2);
-    }
     utility::LogDebug("Done Precompute Neighbours");
+    tbb::parallel_for(
+            tbb::blocked_range<std::size_t>(0, vertices_.size(),
+                                            utility::DefaultGrainSizeTBB()),
+            [&](const tbb::blocked_range<std::size_t> &range) {
+                std::vector<double> dists2;
+                for (std::size_t idx = range.begin(); idx < range.end();
+                     ++idx) {
+                    kdtree.SearchRadius(vertices_[idx], eps, nbs[idx], dists2);
+                }
+            });
 
     bool has_vertex_normals = HasVertexNormals();
     bool has_vertex_colors = HasVertexColors();
@@ -973,12 +998,12 @@ TriangleMesh &TriangleMesh::MergeCloseVertices(double eps) {
             new_vert_mapping[nb] = new_vidx;
             n += 1;
         }
-        new_vertices.push_back(vertex / n);
+        new_vertices.emplace_back(vertex / n);
         if (has_vertex_normals) {
-            new_vertex_normals.push_back(normal / n);
+            new_vertex_normals.emplace_back(normal / n);
         }
         if (has_vertex_colors) {
-            new_vertex_colors.push_back(color / n);
+            new_vertex_colors.emplace_back(color / n);
         }
     }
     utility::LogDebug("Merged {} vertices",
@@ -989,6 +1014,7 @@ TriangleMesh &TriangleMesh::MergeCloseVertices(double eps) {
     std::swap(vertex_colors_, new_vertex_colors);
 
     for (auto &triangle : triangles_) {
+        detail::AssertTriangleIndicesInRange(triangle, old_vertex_count);
         triangle(0) = new_vert_mapping[triangle(0)];
         triangle(1) = new_vert_mapping[triangle(1)];
         triangle(2) = new_vert_mapping[triangle(2)];
@@ -1171,6 +1197,8 @@ double TriangleMesh::ComputeTriangleArea(const Eigen::Vector3d &p0,
 
 double TriangleMesh::GetTriangleArea(size_t triangle_idx) const {
     const Eigen::Vector3i &triangle = triangles_[triangle_idx];
+    detail::AssertTriangleIndicesInRange(
+            triangle, static_cast<int64_t>(vertices_.size()));
     const Eigen::Vector3d &vertex0 = vertices_[triangle(0)];
     const Eigen::Vector3d &vertex1 = vertices_[triangle(1)];
     const Eigen::Vector3d &vertex2 = vertices_[triangle(2)];
@@ -1198,18 +1226,6 @@ double TriangleMesh::GetSurfaceArea(std::vector<double> &triangle_areas) const {
 }
 
 double TriangleMesh::GetVolume() const {
-    // Computes the signed volume of the tetrahedron defined by
-    // the three triangle vertices and the origin. The sign is determined by
-    // checking if the origin is at the same side as the normal with respect to
-    // the triangle.
-    auto GetSignedVolumeOfTriangle = [&](size_t tidx) {
-        const Eigen::Vector3i &triangle = triangles_[tidx];
-        const Eigen::Vector3d &vertex0 = vertices_[triangle(0)];
-        const Eigen::Vector3d &vertex1 = vertices_[triangle(1)];
-        const Eigen::Vector3d &vertex2 = vertices_[triangle(2)];
-        return vertex0.dot(vertex1.cross(vertex2)) / 6.0;
-    };
-
     if (!IsWatertight()) {
         utility::LogError(
                 "The mesh is not watertight, and the volume cannot be "
@@ -1221,14 +1237,30 @@ double TriangleMesh::GetVolume() const {
                 "computed.");
     }
 
-    double volume = 0;
-    int64_t num_triangles = triangles_.size();
-#pragma omp parallel for reduction(+ : volume) \
-        num_threads(utility::EstimateMaxThreads())
-    for (int64_t tidx = 0; tidx < num_triangles; ++tidx) {
-        volume += GetSignedVolumeOfTriangle(tidx);
-    }
-    return std::abs(volume);
+    // Deterministic reduce so the result does not depend on the number of
+    // threads that happen to participate.
+    return std::abs(tbb::parallel_deterministic_reduce(
+            tbb::blocked_range<std::size_t>(0, triangles_.size(),
+                                            utility::DefaultGrainSizeTBB()),
+            0.0,
+            [&](const tbb::blocked_range<std::size_t> &range, double volume) {
+                for (std::size_t tidx = range.begin(); tidx < range.end();
+                     ++tidx) {
+                    // Computes the signed volume of the tetrahedron defined by
+                    // the three triangle vertices and the origin. The sign is
+                    // determined by checking if the origin is at the same side
+                    // as the normal with respect to the triangle.
+                    const Eigen::Vector3i &triangle = triangles_[tidx];
+                    detail::AssertTriangleIndicesInRange(
+                            triangle, static_cast<int64_t>(vertices_.size()));
+                    const Eigen::Vector3d &vertex0 = vertices_[triangle(0)];
+                    const Eigen::Vector3d &vertex1 = vertices_[triangle(1)];
+                    const Eigen::Vector3d &vertex2 = vertices_[triangle(2)];
+                    volume += vertex0.dot(vertex1.cross(vertex2)) / 6.0;
+                }
+                return volume;
+            },
+            std::plus<double>{}));
 }
 
 Eigen::Vector4d TriangleMesh::ComputeTrianglePlane(const Eigen::Vector3d &p0,
@@ -1249,6 +1281,8 @@ Eigen::Vector4d TriangleMesh::ComputeTrianglePlane(const Eigen::Vector3d &p0,
 
 Eigen::Vector4d TriangleMesh::GetTrianglePlane(size_t triangle_idx) const {
     const Eigen::Vector3i &triangle = triangles_[triangle_idx];
+    detail::AssertTriangleIndicesInRange(
+            triangle, static_cast<int64_t>(vertices_.size()));
     const Eigen::Vector3d &vertex0 = vertices_[triangle(0)];
     const Eigen::Vector3d &vertex1 = vertices_[triangle(1)];
     const Eigen::Vector3d &vertex2 = vertices_[triangle(2)];
@@ -1301,6 +1335,8 @@ std::vector<int> TriangleMesh::GetNonManifoldVertices() const {
     std::vector<std::unordered_set<int>> vert_to_triangles(vertices_.size());
     for (size_t tidx = 0; tidx < triangles_.size(); ++tidx) {
         const auto &tria = triangles_[tidx];
+        detail::AssertTriangleIndicesInRange(
+                tria, static_cast<int64_t>(vertices_.size()));
         vert_to_triangles[tria(0)].emplace(int(tidx));
         vert_to_triangles[tria(1)].emplace(int(tidx));
         vert_to_triangles[tria(2)].emplace(int(tidx));
@@ -1359,47 +1395,58 @@ bool TriangleMesh::IsVertexManifold() const {
 
 std::vector<Eigen::Vector2i> TriangleMesh::GetSelfIntersectingTriangles()
         const {
-    std::vector<Eigen::Vector2i> self_intersecting_triangles;
-    for (size_t tidx0 = 0; tidx0 < triangles_.size() - 1; ++tidx0) {
-        const Eigen::Vector3i &tria_p = triangles_[tidx0];
-        const Eigen::Vector3d &p0 = vertices_[tria_p(0)];
-        const Eigen::Vector3d &p1 = vertices_[tria_p(1)];
-        const Eigen::Vector3d &p2 = vertices_[tria_p(2)];
+    detail::AssertTriangleIndicesInRange(
+            triangles_, static_cast<int64_t>(vertices_.size()));
+    tbb::concurrent_vector<Eigen::Vector2i> self_intersecting_triangles;
+    tbb::parallel_for(
+            tbb::blocked_range<std::size_t>(0, triangles_.size(),
+                                            utility::DefaultGrainSizeTBB()),
+            [&](const tbb::blocked_range<std::size_t> &range) {
+                for (std::size_t tidx0 = range.begin(); tidx0 < range.end();
+                     ++tidx0) {
+                    const Eigen::Vector3i &tria_p = triangles_[tidx0];
+                    const Eigen::Vector3d &p0 = vertices_[tria_p(0)];
+                    const Eigen::Vector3d &p1 = vertices_[tria_p(1)];
+                    const Eigen::Vector3d &p2 = vertices_[tria_p(2)];
 
-        const Eigen::Vector3d bb_min1 =
-                p0.array().min(p1.array().min(p2.array()));
-        const Eigen::Vector3d bb_max1 =
-                p0.array().max(p1.array().max(p2.array()));
+                    const Eigen::Vector3d bb_min1 =
+                            p0.array().min(p1.array().min(p2.array()));
+                    const Eigen::Vector3d bb_max1 =
+                            p0.array().max(p1.array().max(p2.array()));
 
-        for (size_t tidx1 = tidx0 + 1; tidx1 < triangles_.size(); ++tidx1) {
-            const Eigen::Vector3i &tria_q = triangles_[tidx1];
-            // check if neighbour triangle
-            if (tria_p(0) == tria_q(0) || tria_p(0) == tria_q(1) ||
-                tria_p(0) == tria_q(2) || tria_p(1) == tria_q(0) ||
-                tria_p(1) == tria_q(1) || tria_p(1) == tria_q(2) ||
-                tria_p(2) == tria_q(0) || tria_p(2) == tria_q(1) ||
-                tria_p(2) == tria_q(2)) {
-                continue;
-            }
+                    for (size_t tidx1 = tidx0 + 1; tidx1 < triangles_.size();
+                         ++tidx1) {
+                        const Eigen::Vector3i &tria_q = triangles_[tidx1];
+                        // check if neighbour triangle
+                        if (tria_p(0) == tria_q(0) || tria_p(0) == tria_q(1) ||
+                            tria_p(0) == tria_q(2) || tria_p(1) == tria_q(0) ||
+                            tria_p(1) == tria_q(1) || tria_p(1) == tria_q(2) ||
+                            tria_p(2) == tria_q(0) || tria_p(2) == tria_q(1) ||
+                            tria_p(2) == tria_q(2)) {
+                            continue;
+                        }
 
-            // check for intersection
-            const Eigen::Vector3d &q0 = vertices_[tria_q(0)];
-            const Eigen::Vector3d &q1 = vertices_[tria_q(1)];
-            const Eigen::Vector3d &q2 = vertices_[tria_q(2)];
+                        // check for intersection
+                        const Eigen::Vector3d &q0 = vertices_[tria_q(0)];
+                        const Eigen::Vector3d &q1 = vertices_[tria_q(1)];
+                        const Eigen::Vector3d &q2 = vertices_[tria_q(2)];
 
-            const Eigen::Vector3d bb_min2 =
-                    q0.array().min(q1.array().min(q2.array()));
-            const Eigen::Vector3d bb_max2 =
-                    q0.array().max(q1.array().max(q2.array()));
-            if (IntersectionTest::AABBAABB(bb_min1, bb_max1, bb_min2,
-                                           bb_max2) &&
-                IntersectionTest::TriangleTriangle3d(p0, p1, p2, q0, q1, q2)) {
-                self_intersecting_triangles.push_back(
-                        Eigen::Vector2i(tidx0, tidx1));
-            }
-        }
-    }
-    return self_intersecting_triangles;
+                        const Eigen::Vector3d bb_min2 =
+                                q0.array().min(q1.array().min(q2.array()));
+                        const Eigen::Vector3d bb_max2 =
+                                q0.array().max(q1.array().max(q2.array()));
+                        if (IntersectionTest::AABBAABB(bb_min1, bb_max1,
+                                                       bb_min2, bb_max2) &&
+                            IntersectionTest::TriangleTriangle3d(p0, p1, p2, q0,
+                                                                 q1, q2)) {
+                            self_intersecting_triangles.push_back(
+                                    Eigen::Vector2i(tidx0, tidx1));
+                        }
+                    }
+                }
+            });
+    return {self_intersecting_triangles.begin(),
+            self_intersecting_triangles.end()};
 }
 
 bool TriangleMesh::IsSelfIntersecting() const {
@@ -1412,6 +1459,10 @@ bool TriangleMesh::IsBoundingBoxIntersecting(const TriangleMesh &other) const {
 }
 
 bool TriangleMesh::IsIntersecting(const TriangleMesh &other) const {
+    detail::AssertTriangleIndicesInRange(
+            triangles_, static_cast<int64_t>(vertices_.size()));
+    detail::AssertTriangleIndicesInRange(
+            other.triangles_, static_cast<int64_t>(other.vertices_.size()));
     if (!IsBoundingBoxIntersecting(other)) {
         return false;
     }
@@ -1442,23 +1493,27 @@ TriangleMesh::ClusterConnectedTriangles() const {
     utility::LogDebug("[ClusterConnectedTriangles] Compute triangle adjacency");
     auto edges_to_triangles = GetEdgeToTrianglesMap();
     std::vector<std::unordered_set<int>> adjacency_list(triangles_.size());
-#pragma omp parallel for schedule(static) \
-        num_threads(utility::EstimateMaxThreads())
-    for (int tidx = 0; tidx < int(triangles_.size()); ++tidx) {
-        const auto &triangle = triangles_[tidx];
-        for (auto tnb :
-             edges_to_triangles[GetOrderedEdge(triangle(0), triangle(1))]) {
-            adjacency_list[tidx].insert(tnb);
-        }
-        for (auto tnb :
-             edges_to_triangles[GetOrderedEdge(triangle(0), triangle(2))]) {
-            adjacency_list[tidx].insert(tnb);
-        }
-        for (auto tnb :
-             edges_to_triangles[GetOrderedEdge(triangle(1), triangle(2))]) {
-            adjacency_list[tidx].insert(tnb);
-        }
-    }
+    tbb::parallel_for(
+            tbb::blocked_range<std::size_t>(0, triangles_.size(),
+                                            utility::DefaultGrainSizeTBB()),
+            [&](const tbb::blocked_range<std::size_t> &range) {
+                for (std::size_t tidx = range.begin(); tidx < range.end();
+                     ++tidx) {
+                    const auto &triangle = triangles_[tidx];
+                    for (auto tnb : edges_to_triangles[GetOrderedEdge(
+                                 triangle(0), triangle(1))]) {
+                        adjacency_list[tidx].insert(tnb);
+                    }
+                    for (auto tnb : edges_to_triangles[GetOrderedEdge(
+                                 triangle(0), triangle(2))]) {
+                        adjacency_list[tidx].insert(tnb);
+                    }
+                    for (auto tnb : edges_to_triangles[GetOrderedEdge(
+                                 triangle(1), triangle(2))]) {
+                        adjacency_list[tidx].insert(tnb);
+                    }
+                }
+            });
     utility::LogDebug(
             "[ClusterConnectedTriangles] Done computing triangle adjacency");
 
@@ -1573,6 +1628,8 @@ void TriangleMesh::RemoveVerticesByMask(const std::vector<bool> &vertex_mask) {
         utility::LogError("vertex_mask has a different size than vertices_");
     }
 
+    const int64_t old_vertex_count = static_cast<int64_t>(vertices_.size());
+
     bool has_normal = HasVertexNormals();
     bool has_color = HasVertexColors();
     int to_vidx = 0;
@@ -1601,6 +1658,7 @@ void TriangleMesh::RemoveVerticesByMask(const std::vector<bool> &vertex_mask) {
     std::vector<bool> triangle_mask(triangles_.size());
     for (size_t tidx = 0; tidx < triangles_.size(); ++tidx) {
         auto &tria = triangles_[tidx];
+        detail::AssertTriangleIndicesInRange(tria, old_vertex_count);
         triangle_mask[tidx] = vertex_mask[tria(0)] || vertex_mask[tria(1)] ||
                               vertex_mask[tria(2)];
         if (!triangle_mask[tidx]) {

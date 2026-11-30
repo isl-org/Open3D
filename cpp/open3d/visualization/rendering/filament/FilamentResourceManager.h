@@ -1,7 +1,7 @@
 // ----------------------------------------------------------------------------
 // -                        Open3D: www.open3d.org                            -
 // ----------------------------------------------------------------------------
-// Copyright (c) 2018-2024 www.open3d.org
+// Copyright (c) 2018-2026 www.open3d.org
 // SPDX-License-Identifier: MIT
 // ----------------------------------------------------------------------------
 
@@ -93,11 +93,11 @@ public:
     // Creates a texture for use as a depth attachment to a RenderTarget
     TextureHandle CreateDepthAttachmentTexture(int width, int height);
 
-    // Creates a Filament texture that wraps an externally-owned GL texture.
-    // The caller retains ownership of the GL texture — Filament will not
-    // delete it.  `format` is a Filament InternalFormat, `usage` is a
-    // combination of Filament TextureUsage flags.
-    TextureHandle CreateImportedTexture(std::uint32_t gl_handle,
+    // Creates a Filament texture that wraps an externally-owned texture.
+    // The caller retains ownership — Filament will not delete it. `format` is
+    // a Filament InternalFormat, `usage` is a combination of TextureUsage
+    // flags.
+    TextureHandle CreateImportedTexture(intptr_t texture_handle,
                                         int width,
                                         int height,
                                         int format,

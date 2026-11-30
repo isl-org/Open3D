@@ -1,7 +1,7 @@
 // ----------------------------------------------------------------------------
 // -                        Open3D: www.open3d.org                            -
 // ----------------------------------------------------------------------------
-// Copyright (c) 2018-2024 www.open3d.org
+// Copyright (c) 2018-2026 www.open3d.org
 // SPDX-License-Identifier: MIT
 // ----------------------------------------------------------------------------
 
@@ -144,6 +144,7 @@ private:
 class CUDAScopedStream {
 private:
     struct CreateNewStreamTag {
+        constexpr CreateNewStreamTag() = default;
         CreateNewStreamTag(const CreateNewStreamTag&) = delete;
         CreateNewStreamTag& operator=(const CreateNewStreamTag&) = delete;
         CreateNewStreamTag(CreateNewStreamTag&&) = delete;
@@ -294,6 +295,27 @@ void __OPEN3D_GET_LAST_CUDA_ERROR(const char* message,
                                   const int line);
 
 }  // namespace core
+
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+
+namespace detail {
+
+OPEN3D_DEVICE __forceinline__ void Open3DCudaAssertReportAndTrap(
+        const char* message) {
+    static __device__ int open3d_cuda_assert_reported;
+    if (atomicExch(&open3d_cuda_assert_reported, 1) == 0) {
+        printf("Open3D CUDA assertion failed at block [%u,%u,%u], thread "
+               "[%u,%u,%u]:\n%s\n",
+               blockIdx.x, blockIdx.y, blockIdx.z, threadIdx.x, threadIdx.y,
+               threadIdx.z, message);
+    }
+    __trap();
+}
+
+}  // namespace detail
+
+#endif  // defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+
 }  // namespace open3d
 
 #endif

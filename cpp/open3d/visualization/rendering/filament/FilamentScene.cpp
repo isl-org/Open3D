@@ -1,7 +1,7 @@
 // ----------------------------------------------------------------------------
 // -                        Open3D: www.open3d.org                            -
 // ----------------------------------------------------------------------------
-// Copyright (c) 2018-2024 www.open3d.org
+// Copyright (c) 2018-2026 www.open3d.org
 // SPDX-License-Identifier: MIT
 // ----------------------------------------------------------------------------
 
@@ -97,33 +97,38 @@ using MaterialHandle = open3d::visualization::rendering::MaterialHandle;
 using ResourceManager =
         open3d::visualization::rendering::FilamentResourceManager;
 
-std::unordered_map<std::string, MaterialHandle> shader_mappings = {
-        {"defaultLit", ResourceManager::kDefaultLit},
-        {"defaultLitTransparency",
-         ResourceManager::kDefaultLitWithTransparency},
-        {"defaultLitSSR", ResourceManager::kDefaultLitSSR},
-        {"defaultUnlitTransparency",
-         ResourceManager::kDefaultUnlitWithTransparency},
-        {"defaultUnlit", ResourceManager::kDefaultUnlit},
-        {"normals", ResourceManager::kDefaultNormalShader},
-        {"depth", ResourceManager::kDefaultDepthShader},
-        {"depthValue", ResourceManager::kDefaultDepthValueShader},
-        {"unlitGradient", ResourceManager::kDefaultUnlitGradientShader},
-        {"unlitSolidColor", ResourceManager::kDefaultUnlitSolidColorShader},
-        {"unlitPolygonOffset",
-         ResourceManager::kDefaultUnlitPolygonOffsetShader},
-        {"unlitBackground", ResourceManager::kDefaultUnlitBackgroundShader},
-        {"infiniteGroundPlane", ResourceManager::kInfinitePlaneShader},
-        {"unlitLine", ResourceManager::kDefaultLineShader}};
+const std::unordered_map<std::string, MaterialHandle>& ShaderMappings() {
+    // Built on first use so MaterialHandle::Next() ids in
+    // FilamentResourceManager.cpp are initialized first (avoids SIOF).
+    static const std::unordered_map<std::string, MaterialHandle> mappings = {
+            {"defaultLit", ResourceManager::kDefaultLit},
+            {"defaultLitTransparency",
+             ResourceManager::kDefaultLitWithTransparency},
+            {"defaultLitSSR", ResourceManager::kDefaultLitSSR},
+            {"defaultUnlitTransparency",
+             ResourceManager::kDefaultUnlitWithTransparency},
+            {"defaultUnlit", ResourceManager::kDefaultUnlit},
+            {"normals", ResourceManager::kDefaultNormalShader},
+            {"depth", ResourceManager::kDefaultDepthShader},
+            {"depthValue", ResourceManager::kDefaultDepthValueShader},
+            {"unlitGradient", ResourceManager::kDefaultUnlitGradientShader},
+            {"unlitSolidColor", ResourceManager::kDefaultUnlitSolidColorShader},
+            {"unlitPolygonOffset",
+             ResourceManager::kDefaultUnlitPolygonOffsetShader},
+            {"unlitBackground", ResourceManager::kDefaultUnlitBackgroundShader},
+            {"infiniteGroundPlane", ResourceManager::kInfinitePlaneShader},
+            {"unlitLine", ResourceManager::kDefaultLineShader}};
+    return mappings;
+}
 
-MaterialHandle kColorOnlyMesh = ResourceManager::kDefaultUnlit;
-MaterialHandle kPlainMesh = ResourceManager::kDefaultLit;
-MaterialHandle kMesh = ResourceManager::kDefaultLit;
-
-MaterialHandle kColoredPointcloud = ResourceManager::kDefaultUnlit;
-MaterialHandle kPointcloud = ResourceManager::kDefaultLit;
-
-MaterialHandle kLineset = ResourceManager::kDefaultUnlit;
+MaterialHandle ShaderToMaterial(const std::string& shader_name) {
+    const auto& mappings = ShaderMappings();
+    auto it = mappings.find(shader_name);
+    if (it != mappings.end() && it->second) {
+        return it->second;
+    }
+    return ResourceManager::kDefaultUnlit;
+}
 
 }  // namespace defaults_mapping
 
@@ -231,10 +236,11 @@ namespace open3d {
 namespace visualization {
 namespace rendering {
 
-void FilamentScene::MarkGeometryChanged() { ++geometry_change_id_; }
-
-std::uint64_t FilamentScene::GetGeometryChangeId() const {
-    return geometry_change_id_;
+void FilamentScene::MarkGaussianSplatChanged() {
+    ++gaussian_splat_revision_;
+    if (merged_gs_attrs_) {
+        merged_gs_attrs_->revision = gaussian_splat_revision_;
+    }
 }
 
 FilamentScene::FilamentScene(filament::Engine& engine,
@@ -382,6 +388,18 @@ void FilamentScene::ForEachActiveView(
     for (auto& pair : views_) {
         auto& container = pair.second;
         if (!container.is_active || !container.view) {
+            continue;
+        }
+        callback(*container.view);
+    }
+}
+
+void FilamentScene::ForEachViewToRender(
+        const std::function<void(FilamentView&)>& callback) {
+    for (auto& pair : views_) {
+        auto& container = pair.second;
+        if (!container.is_active || container.render_count == 0 ||
+            !container.view) {
             continue;
         }
         callback(*container.view);
@@ -566,7 +584,8 @@ void FilamentScene::RebuildMergedGaussianData() {
     merge_geoms.reserve(geometries_.size());
 
     // Aggregate RenderConfig: elementwise max across all objects' materials.
-    std::uint32_t max_tiles_per_splat = 32u;
+    std::uint32_t max_tiles_per_splat = 256u;
+    std::uint32_t avg_tiles_per_splat = 32u;
     std::uint32_t max_tile_entries_total = 32u * 1024u * 1024u;
 
     for (auto& [obj_name, geom] : geometries_) {
@@ -579,6 +598,8 @@ void FilamentScene::RebuildMergedGaussianData() {
         const auto& mat = geom.mat.properties;
         max_tiles_per_splat = std::max(max_tiles_per_splat,
                                        mat.gaussian_splat_max_tiles_per_splat);
+        avg_tiles_per_splat = std::max(avg_tiles_per_splat,
+                                       mat.gaussian_splat_avg_tiles_per_splat);
         max_tile_entries_total =
                 std::max(max_tile_entries_total,
                          mat.gaussian_splat_max_tile_entries_total);
@@ -601,6 +622,7 @@ void FilamentScene::RebuildMergedGaussianData() {
         if (auto* gcr = fr->GetGaussianSplatRenderer()) {
             auto cfg = gcr->GetRenderConfig();
             cfg.max_tiles_per_splat = max_tiles_per_splat;
+            cfg.avg_tiles_per_splat = avg_tiles_per_splat;
             cfg.max_tile_entries_total = max_tile_entries_total;
             gcr->SetRenderConfig(cfg);
         }
@@ -623,6 +645,17 @@ void FilamentScene::SetRenderOnce(const ViewHandle& view_id) {
     }
 }
 
+bool FilamentScene::SetRenderOnce(const FilamentView& view) {
+    for (auto& [view_id, container] : views_) {
+        if (container.view.get() == &view) {
+            container.is_active = true;
+            container.render_count = 1;
+            return true;
+        }
+    }
+    return false;
+}
+
 void FilamentScene::RemoveView(const ViewHandle& view_id) {
     views_.erase(view_id);
 }
@@ -638,8 +671,7 @@ MaterialInstanceHandle FilamentScene::AssignMaterialToFilamentGeometry(
         filament::RenderableManager::Builder& builder,
         const MaterialRecord& material) {
     // TODO: put this in a method
-    auto shader = defaults_mapping::shader_mappings[material.shader];
-    if (!shader) shader = defaults_mapping::kColorOnlyMesh;
+    auto shader = defaults_mapping::ShaderToMaterial(material.shader);
 
     auto material_instance = resource_mgr_.CreateMaterialInstance(shader);
     auto wmat_instance = resource_mgr_.GetMaterialInstance(material_instance);
@@ -709,7 +741,9 @@ bool FilamentScene::AddGeometry(const std::string& object_name,
         }
     }
     if (success) {
-        MarkGeometryChanged();
+        // Mesh changes alter the cached Filament color/depth attachments that
+        // Gaussian compositing samples, so invalidate its per-view render data.
+        MarkGaussianSplatChanged();
     }
     return success;
 }
@@ -732,6 +766,11 @@ bool FilamentScene::AddGeometry(const std::string& object_name,
     if (const auto* pc =
                 dynamic_cast<const t::geometry::PointCloud*>(&geometry);
         pc && pc->IsGaussianSplat()) {
+#if !OPEN3D_FILAMENT_VULKAN_EXTERNAL_IMAGE_IMPORT && !defined(__APPLE__)
+        utility::LogError(
+                "Gaussian splat rendering requires Open3D's patched Filament "
+                "library on this platform.");
+#endif
         if (geometries_.count(object_name)) {
             RemoveGeometry(object_name);
         }
@@ -761,7 +800,7 @@ bool FilamentScene::AddGeometry(const std::string& object_name,
         }
         CacheGaussianSplatData(object_name, *pc, internal_material);
         RebuildMergedGaussianData();
-        MarkGeometryChanged();
+        MarkGaussianSplatChanged();
         return true;
     }
 
@@ -812,7 +851,9 @@ bool FilamentScene::AddGeometry(const std::string& object_name,
         }
     }
     if (success) {
-        MarkGeometryChanged();
+        // Mesh changes alter the cached Filament color/depth attachments that
+        // Gaussian compositing samples, so invalidate its per-view render data.
+        MarkGaussianSplatChanged();
     }
     return success;
 }
@@ -856,8 +897,6 @@ bool FilamentScene::AddGeometry(const std::string& object_name,
         mesh_object_names.push_back(derived_name);
     }
     model_geometries_[object_name] = mesh_object_names;
-
-    MarkGeometryChanged();
 
     return true;
 }
@@ -945,7 +984,7 @@ void FilamentScene::UpdateGeometry(const std::string& object_name,
             CacheGaussianSplatData(object_name, point_cloud,
                                    geoms[0]->mat.properties);
             RebuildMergedGaussianData();
-            MarkGeometryChanged();
+            MarkGaussianSplatChanged();
             return;
         }
         // Note: There should only be a single entry in geoms
@@ -993,6 +1032,7 @@ void FilamentScene::UpdateGeometry(const std::string& object_name,
                         points.GetDataPtr(), vertex_array_size);
                 vbuf->setBufferAt(engine_, 0, std::move(pts_descriptor));
             }
+            MarkGaussianSplatChanged();
         }
 
         if (update_flags & kUpdateColorsFlag && point_cloud.HasPointColors()) {
@@ -1083,17 +1123,16 @@ void FilamentScene::UpdateGeometry(const std::string& object_name,
 #pragma clang diagnostic pop
 #endif
         }
-
-        MarkGeometryChanged();
     }
 }
 
 void FilamentScene::RemoveGeometry(const std::string& object_name) {
-    bool removed_geometry = false;
     bool removed_gs = false;
+    bool scene_changed = false;
     auto geoms = GetGeometry(object_name, false);
     if (!geoms.empty()) {
         for (auto* g : geoms) {
+            scene_changed = true;
             if (g->gs_splat_count > 0) {
                 per_object_gs_attrs_.erase(g->name);
                 removed_gs = true;
@@ -1103,13 +1142,11 @@ void FilamentScene::RemoveGeometry(const std::string& object_name) {
             }
             g->ReleaseResources(engine_, resource_mgr_);
             geometries_.erase(g->name);
-            removed_geometry = true;
         }
     }
 
     if (GeometryIsModel(object_name)) {
         model_geometries_.erase(object_name);
-        removed_geometry = true;
     }
 
     if (removed_gs) {
@@ -1117,18 +1154,20 @@ void FilamentScene::RemoveGeometry(const std::string& object_name) {
         RebuildMergedGaussianData();
     }
 
-    if (removed_geometry) {
-        MarkGeometryChanged();
+    if (scene_changed) {
+        // Removed mesh attachments can expose or uncover splats. Advance the
+        // shared revision so both Metal and Vulkan rerun GS compositing.
+        MarkGaussianSplatChanged();
     }
 }
 
 void FilamentScene::ShowGeometry(const std::string& object_name, bool show) {
-    bool changed = false;
+    bool scene_changed = false;
     auto geoms = GetGeometry(object_name);
     for (auto* g : geoms) {
         if (g->visible != show) {
             g->visible = show;
-            changed = true;
+            scene_changed = true;
             if (!g->filament_entity.isNull()) {
                 if (show) {
                     scene_->addEntity(g->filament_entity);
@@ -1156,8 +1195,10 @@ void FilamentScene::ShowGeometry(const std::string& object_name, bool show) {
             }
         }
     }
-    if (changed) {
-        MarkGeometryChanged();
+    if (scene_changed) {
+        // Visibility changes affect the Filament attachments sampled by the
+        // composite stage, even when the toggled object is not a splat.
+        MarkGaussianSplatChanged();
     }
 }
 
@@ -1194,8 +1235,8 @@ FilamentScene::GetGeometryTransformInstance(RenderableGeometry* geom) {
 
 void FilamentScene::SetGeometryTransform(const std::string& object_name,
                                          const Transform& transform) {
-    bool changed = false;
     auto geoms = GetGeometry(object_name);
+    bool scene_changed = false;
     for (auto* g : geoms) {
         auto itransform = GetGeometryTransformInstance(g);
         if (itransform.isValid()) {
@@ -1204,11 +1245,11 @@ void FilamentScene::SetGeometryTransform(const std::string& object_name,
             transform_mgr.setTransform(
                     itransform,
                     converters::FilamentMatrixFromEigenMatrix(ematrix));
-            changed = true;
+            scene_changed = true;
         }
     }
-    if (changed) {
-        MarkGeometryChanged();
+    if (scene_changed) {
+        MarkGaussianSplatChanged();
     }
 }
 
@@ -1258,7 +1299,6 @@ geometry::AxisAlignedBoundingBox FilamentScene::GetGeometryBoundingBox(
 void FilamentScene::GeometryShadows(const std::string& object_name,
                                     bool cast_shadows,
                                     bool receive_shadows) {
-    bool changed = false;
     auto geoms = GetGeometry(object_name);
     for (auto* g : geoms) {
         if (g->filament_entity.isNull()) continue;
@@ -1267,34 +1307,29 @@ void FilamentScene::GeometryShadows(const std::string& object_name,
                 renderable_mgr.getInstance(g->filament_entity);
         renderable_mgr.setCastShadows(inst, cast_shadows);
         renderable_mgr.setReceiveShadows(inst, receive_shadows);
-        changed = true;
-    }
-    if (changed) {
-        MarkGeometryChanged();
     }
 }
 
 void FilamentScene::SetGeometryCulling(const std::string& object_name,
                                        bool enable) {
-    bool changed = false;
     auto geoms = GetGeometry(object_name);
+    bool scene_changed = false;
     for (auto* g : geoms) {
+        scene_changed = scene_changed || g->culling_enabled != enable;
         g->culling_enabled = enable;
         if (g->filament_entity.isNull()) continue;
         auto& renderable_mgr = engine_.getRenderableManager();
         filament::RenderableManager::Instance inst =
                 renderable_mgr.getInstance(g->filament_entity);
         renderable_mgr.setCulling(inst, enable);
-        changed = true;
     }
-    if (changed) {
-        MarkGeometryChanged();
+    if (scene_changed) {
+        MarkGaussianSplatChanged();
     }
 }
 
 void FilamentScene::SetGeometryPriority(const std::string& object_name,
                                         uint8_t priority) {
-    bool changed = false;
     auto geoms = GetGeometry(object_name);
     for (auto* g : geoms) {
         g->priority = (int)priority;
@@ -1303,10 +1338,6 @@ void FilamentScene::SetGeometryPriority(const std::string& object_name,
         filament::RenderableManager::Instance inst =
                 renderable_mgr.getInstance(g->filament_entity);
         renderable_mgr.setPriority(inst, priority);
-        changed = true;
-    }
-    if (changed) {
-        MarkGeometryChanged();
     }
 }
 
@@ -1644,8 +1675,7 @@ void FilamentScene::OverrideMaterialInternal(RenderableGeometry* geom,
     // Has the shader changed?
     if (geom->mat.properties.shader != material.shader) {
         // TODO: put this in a method
-        auto shader = defaults_mapping::shader_mappings[material.shader];
-        if (!shader) shader = defaults_mapping::kColorOnlyMesh;
+        auto shader = defaults_mapping::ShaderToMaterial(material.shader);
         auto old_mi = geom->mat.mat_instance;
         auto new_mi = resource_mgr_.CreateMaterialInstance(shader);
         auto wmat_instance = resource_mgr_.GetMaterialInstance(new_mi);
@@ -1697,14 +1727,9 @@ void FilamentScene::OverrideMaterialInternal(RenderableGeometry* geom,
 
 void FilamentScene::OverrideMaterial(const std::string& object_name,
                                      const MaterialRecord& material) {
-    bool changed = false;
     auto geoms = GetGeometry(object_name);
     for (auto* g : geoms) {
         OverrideMaterialInternal(g, material);
-        changed = true;
-    }
-    if (changed) {
-        MarkGeometryChanged();
     }
 }
 
@@ -1719,7 +1744,6 @@ void FilamentScene::OverrideMaterial(const std::string& object_name,
         return;
     }
     const auto& submesh_names = it->second;
-    bool changed = false;
     for (size_t i = 0; i < submesh_names.size() && i < model.meshes_.size();
          ++i) {
         auto geom_entry = geometries_.find(submesh_names[i]);
@@ -1728,10 +1752,6 @@ void FilamentScene::OverrideMaterial(const std::string& object_name,
         }
         const auto& material = model.materials_[model.meshes_[i].material_idx];
         OverrideMaterialInternal(&geom_entry->second, material);
-        changed = true;
-    }
-    if (changed) {
-        MarkGeometryChanged();
     }
 }
 
@@ -1743,16 +1763,11 @@ void FilamentScene::QueryGeometry(std::vector<std::string>& geometry) {
 
 void FilamentScene::OverrideMaterialAll(const MaterialRecord& material,
                                         bool shader_only) {
-    bool changed = false;
     for (auto& ge : geometries_) {
         if (ge.first == kBackgroundName) {
             continue;
         }
         OverrideMaterialInternal(&ge.second, material, shader_only);
-        changed = true;
-    }
-    if (changed) {
-        MarkGeometryChanged();
     }
 }
 
@@ -2442,7 +2457,8 @@ void FilamentScene::RenderableGeometry::ReleaseResources(
     }
 }
 
-void FilamentScene::Draw(filament::Renderer& renderer) {
+void FilamentScene::Draw(filament::Renderer& renderer,
+                         std::vector<FilamentView*>& rendered_views) {
     for (auto& pair : views_) {
         auto& container = pair.second;
         // Skip inactive views
@@ -2455,6 +2471,7 @@ void FilamentScene::Draw(filament::Renderer& renderer) {
         container.view->PreRender();
         renderer.render(container.view->GetNativeView());
         container.view->PostRender();
+        rendered_views.push_back(container.view.get());
     }
 }
 

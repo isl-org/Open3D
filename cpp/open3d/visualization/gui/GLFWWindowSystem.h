@@ -1,7 +1,7 @@
 // ----------------------------------------------------------------------------
 // -                        Open3D: www.open3d.org                            -
 // ----------------------------------------------------------------------------
-// Copyright (c) 2018-2024 www.open3d.org
+// Copyright (c) 2018-2026 www.open3d.org
 // SPDX-License-Identifier: MIT
 // ----------------------------------------------------------------------------
 
@@ -73,6 +73,7 @@ public:
     MenuBase* CreateOSMenu() override;
 
     void SetClipboardText(OSWindow w, const char* text) override;
+    std::string GetClipboardText(OSWindow w) override;
 
 private:
     static void DrawCallback(GLFWwindow* window);

@@ -1,7 +1,7 @@
 // ----------------------------------------------------------------------------
 // -                        Open3D: www.open3d.org                            -
 // ----------------------------------------------------------------------------
-// Copyright (c) 2018-2024 www.open3d.org
+// Copyright (c) 2018-2026 www.open3d.org
 // SPDX-License-Identifier: MIT
 // ----------------------------------------------------------------------------
 //
@@ -24,7 +24,7 @@ namespace rendering {
 class FilamentResourceManager;
 
 /// Create the Vulkan compute Gaussian splat backend.
-/// Returns nullptr if GaussianSplatVulkanInteropContext is not initialized.
+/// Returns nullptr if GaussianSplatVulkanContext is not initialized.
 [[nodiscard]] std::unique_ptr<GaussianSplatRenderer::Backend>
 CreateGaussianSplatVulkanBackend(
         FilamentResourceManager& resource_mgr,

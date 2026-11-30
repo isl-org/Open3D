@@ -9,21 +9,12 @@ macro(open3d_add_app_gui SRC_DIR APP_NAME TARGET_NAME)
         file(GLOB RESOURCE_FILES "${SOURCE_DIR}/*.icns")
         list(APPEND RESOURCE_FILES "${SOURCE_DIR}/Assets.car")
 
-        set(INFO_PLIST "${SOURCE_DIR}/Info.plist.in")
-
-        set(MACOSX_BUNDLE_NAME ${APP_NAME})
-        set(MACOSX_BUNDLE_EXECUTABLE_NAME ${APP_NAME})
-        set(MACOSX_BUNDLE_GUI_IDENTIFIER com.isl-org.open3d.${APP_NAME})
-        set(MACOSX_BUNDLE_LONG_VERSION_STRING ${PROJECT_VERSION_THREE_NUMBER})
-        set(MACOSX_BUNDLE_SHORT_VERSION_STRING ${PROJECT_VERSION_THREE_NUMBER})
-        set(MACOSX_BUNDLE_BUNDLE_VERSION ${PROJECT_VERSION_THREE_NUMBER})
-        set(MACOSX_BUNDLE_COPYRIGHT "Copyright (c) 2018-2025 www.open3d.org")
     endif()
 
     # Copy the resource files. This needs to be done as a post-build step
     # because on macOS, we don't know the bundle directory until build time
     # if we are using Xcode.
-    set(RESOURCE_FILES ${GUI_RESOURCE_FILES} ${RESOURCE_FILES})
+    set(EXTRA_RESOURCE_FILES ${RESOURCE_FILES})
     if (APPLE)
         set(RESOURCE_DIR_NAME "Contents/Resources")
     else ()
@@ -37,7 +28,12 @@ macro(open3d_add_app_gui SRC_DIR APP_NAME TARGET_NAME)
             POST_BUILD
             # copy the resource files into the bundle
             COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_BUNDLE_DIR:${TARGET_NAME}>/${RESOURCE_DIR_NAME}"
-            COMMAND ${CMAKE_COMMAND} -E copy ${RESOURCE_FILES} "$<TARGET_BUNDLE_DIR:${TARGET_NAME}>/${RESOURCE_DIR_NAME}"
+            # Copy the full GUI resources directory to preserve subfolders like `gaussian_splat/`.
+            COMMAND ${CMAKE_COMMAND} -E copy_directory "${GUI_RESOURCE_DIR}"
+                    "$<TARGET_BUNDLE_DIR:${TARGET_NAME}>/${RESOURCE_DIR_NAME}"
+            # Copy macOS-only extra bundle files (e.g. icns / Assets.car).
+            COMMAND ${CMAKE_COMMAND} -E copy ${EXTRA_RESOURCE_FILES}
+                    "$<TARGET_BUNDLE_DIR:${TARGET_NAME}>/${RESOURCE_DIR_NAME}"
             # copy external libraries (e.g. SDL into the bundle and fixup
             # the search paths
             COMMAND ${APPS_DIR}/fixup_macosx_bundle.sh "$<TARGET_BUNDLE_DIR:${TARGET_NAME}>"
@@ -49,6 +45,8 @@ macro(open3d_add_app_gui SRC_DIR APP_NAME TARGET_NAME)
             COMMAND ${CMAKE_COMMAND} -E make_directory "${APP_DIR}/${RESOURCE_DIR_NAME}"
             COMMAND ${CMAKE_COMMAND} -E copy_directory "${GUI_RESOURCE_DIR}" "${APP_DIR}/${RESOURCE_DIR_NAME}"
         )
+        install(FILES "$<TARGET_FILE:TBB::tbb>"
+                DESTINATION "${CMAKE_INSTALL_PREFIX}/bin/${APP_NAME}")
         if (UNIX)
             install(DIRECTORY   "${APP_DIR}"
                     DESTINATION "${CMAKE_INSTALL_PREFIX}/bin"
@@ -87,10 +85,17 @@ macro(open3d_add_app_gui SRC_DIR APP_NAME TARGET_NAME)
 
             # MSVC puts the binary in bin/Open3D/Release/Open3D.exe
             # so we can't just install() the build results, and need to do them piecemeal.
+            get_property(IS_MULTI_CONFIG GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+            if (IS_MULTI_CONFIG)
+                set(APP_BINARY_DIR "${APP_DIR}/$<CONFIG>")
+            else()
+                set(APP_BINARY_DIR "${APP_DIR}")
+            endif()
+
             install(DIRECTORY   "${APP_DIR}/resources"
                     DESTINATION "${CMAKE_INSTALL_PREFIX}/bin/${APP_NAME}"
                     USE_SOURCE_PERMISSIONS)
-            install(FILES   "${APP_DIR}/$<CONFIG>/${TARGET_NAME}.exe"
+            install(FILES   "${APP_BINARY_DIR}/${TARGET_NAME}.exe"
                     DESTINATION "${CMAKE_INSTALL_PREFIX}/bin/${APP_NAME}"
                     RENAME "${APP_NAME}.exe")
         else()
@@ -112,13 +117,40 @@ macro(open3d_add_app_common SRC_DIR APP_NAME TARGET_NAME)
         add_executable(${TARGET_NAME} ${SOURCE_FILES} ${HEADER_FILES})
         set_target_properties(${TARGET_NAME} PROPERTIES
                               MACOSX_BUNDLE TRUE
-                              MACOSX_BUNDLE_INFO_PLIST "${INFO_PLIST}"
+                              MACOSX_BUNDLE_NAME ${APP_NAME}
+                              MACOSX_BUNDLE_EXECUTABLE_NAME ${APP_NAME}
+                              MACOSX_BUNDLE_GUI_IDENTIFIER
+                              com.isl-org.open3d.${APP_NAME}
+                              MACOSX_BUNDLE_LONG_VERSION_STRING
+                              ${PROJECT_VERSION_THREE_NUMBER}
+                              MACOSX_BUNDLE_SHORT_VERSION_STRING
+                              ${PROJECT_VERSION_THREE_NUMBER}
+                              MACOSX_BUNDLE_BUNDLE_VERSION
+                              ${PROJECT_VERSION_THREE_NUMBER}
+                              MACOSX_BUNDLE_COPYRIGHT
+                              "Copyright (c) 2018-2026 www.open3d.org"
                               XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY "" # disable
                               OUTPUT_NAME ${APP_NAME}
                               INSTALL_RPATH "@loader_path;@loader_path/../lib/")
+        if (EXISTS "${SOURCE_DIR}/Info.plist.in")
+            set_property(TARGET ${TARGET_NAME} PROPERTY
+                         MACOSX_BUNDLE_INFO_PLIST
+                         "${SOURCE_DIR}/Info.plist.in")
+        endif()
     elseif (WIN32)
         set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/../${APP_NAME}")
         add_executable(${TARGET_NAME} ${SOURCE_FILES} ${HEADER_FILES})
+        # Suppress the console window while keeping the standard main() entry point (no WinMain).
+        set_target_properties(${TARGET_NAME} PROPERTIES WIN32_EXECUTABLE TRUE)
+        if (CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
+            target_link_options(${TARGET_NAME} PRIVATE
+                                "-Xlinker" "/ENTRY:mainCRTStartup")
+        elseif (MSVC)
+            target_link_options(${TARGET_NAME} PRIVATE "/ENTRY:mainCRTStartup")
+        else()
+            target_link_options(${TARGET_NAME} PRIVATE
+                                "-Xlinker" "/ENTRY:mainCRTStartup")
+        endif()
     else()
         set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/../${APP_NAME}")
         add_executable(${TARGET_NAME} ${SOURCE_FILES} ${HEADER_FILES})
@@ -143,6 +175,18 @@ endmacro()
 if (BUILD_GUI)
     open3d_add_app_common(Open3DViewer Open3D Open3DViewer)
     open3d_add_app_gui(Open3DViewer Open3D Open3DViewer)
+    if (WIN32)
+        add_custom_target(Open3DViewerMSIX
+            COMMAND "${CMAKE_COMMAND}" --install "${CMAKE_BINARY_DIR}"
+                --config "$<CONFIG>"
+            COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
+                    -File "${PROJECT_SOURCE_DIR}/cpp/apps/Open3DViewer/WindowsMSIX/build_msix.ps1"
+                    -InstallDir "${CMAKE_INSTALL_PREFIX}/bin/Open3D"
+                    -Version "${PROJECT_VERSION}"
+                    -OutDir "${CMAKE_BINARY_DIR}/msix-package"
+            VERBATIM)
+            add_dependencies(Open3DViewerMSIX Open3DViewer)
+    endif()
 endif()
 
 open3d_add_app_common(OfflineReconstruction OfflineReconstruction OfflineReconstruction)

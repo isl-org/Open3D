@@ -1,7 +1,7 @@
 // ----------------------------------------------------------------------------
 // -                        Open3D: www.open3d.org                            -
 // ----------------------------------------------------------------------------
-// Copyright (c) 2018-2024 www.open3d.org
+// Copyright (c) 2018-2026 www.open3d.org
 // SPDX-License-Identifier: MIT
 // ----------------------------------------------------------------------------
 
@@ -106,6 +106,8 @@ OPEN3D_HOST_DEVICE void UpdateSPFHFeature(const scalar_t *feature,
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 void ComputeFPFHFeatureCUDA
+#elif defined(SYCL_LANGUAGE_VERSION)
+void ComputeFPFHFeatureSYCL
 #else
 void ComputeFPFHFeatureCPU
 #endif

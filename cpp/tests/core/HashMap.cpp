@@ -1,7 +1,7 @@
 // ----------------------------------------------------------------------------
 // -                        Open3D: www.open3d.org                            -
 // ----------------------------------------------------------------------------
-// Copyright (c) 2018-2024 www.open3d.org
+// Copyright (c) 2018-2026 www.open3d.org
 // SPDX-License-Identifier: MIT
 // ----------------------------------------------------------------------------
 
@@ -14,6 +14,7 @@
 #include "open3d/core/Device.h"
 #include "open3d/core/Indexer.h"
 #include "open3d/core/MemoryManager.h"
+#include "open3d/core/SYCLUtils.h"
 #include "open3d/core/SizeVector.h"
 #include "open3d/core/hashmap/HashSet.h"
 #include "open3d/utility/FileSystem.h"
@@ -49,10 +50,11 @@ public:
     std::vector<V> vals_;
 };
 
-class HashMapPermuteDevices : public PermuteDevices {};
-INSTANTIATE_TEST_SUITE_P(HashMap,
-                         HashMapPermuteDevices,
-                         testing::ValuesIn(PermuteDevices::TestCases()));
+class HashMapPermuteDevices : public PermuteDevicesWithSYCL {};
+INSTANTIATE_TEST_SUITE_P(
+        HashMap,
+        HashMapPermuteDevices,
+        testing::ValuesIn(PermuteDevicesWithSYCL::TestCases()));
 
 TEST_P(HashMapPermuteDevices, SimpleInit) {
     core::Device device = GetParam();
@@ -66,6 +68,8 @@ TEST_P(HashMapPermuteDevices, SimpleInit) {
         backends.push_back(core::HashBackendType::Slab);
 #endif
         backends.push_back(core::HashBackendType::StdGPU);
+    } else if (device.IsSYCL()) {
+        backends.push_back(core::HashBackendType::Default);
     } else {
         backends.push_back(core::HashBackendType::TBB);
     }
@@ -101,6 +105,8 @@ TEST_P(HashMapPermuteDevices, Find) {
         backends.push_back(core::HashBackendType::Slab);
 #endif
         backends.push_back(core::HashBackendType::StdGPU);
+    } else if (device.IsSYCL()) {
+        backends.push_back(core::HashBackendType::Default);
     } else {
         backends.push_back(core::HashBackendType::TBB);
     }
@@ -150,6 +156,8 @@ TEST_P(HashMapPermuteDevices, Insert) {
         backends.push_back(core::HashBackendType::Slab);
 #endif
         backends.push_back(core::HashBackendType::StdGPU);
+    } else if (device.IsSYCL()) {
+        backends.push_back(core::HashBackendType::Default);
     } else {
         backends.push_back(core::HashBackendType::TBB);
     }
@@ -208,6 +216,8 @@ TEST_P(HashMapPermuteDevices, Erase) {
         backends.push_back(core::HashBackendType::Slab);
 #endif
         backends.push_back(core::HashBackendType::StdGPU);
+    } else if (device.IsSYCL()) {
+        backends.push_back(core::HashBackendType::Default);
     } else {
         backends.push_back(core::HashBackendType::TBB);
     }
@@ -265,6 +275,60 @@ TEST_P(HashMapPermuteDevices, Erase) {
     }
 }
 
+// Regression test for duplicate-key CAS losers in SYCLHashBackend::Insert.
+// The duplicate-heavy first batch drives concurrent same-key races; the
+// second batch fills the capacity selected for the first batch without a
+// reserve, proving that every losing reservation was returned exactly once.
+TEST_P(HashMapPermuteDevices, InsertNoCapacitySlack) {
+    core::Device device = GetParam();
+    std::vector<core::HashBackendType> backends;
+    if (device.IsCUDA()) {
+#ifndef USE_HIP
+        // The Slab (warp-cooperative) backend's 32-lane lane election is not
+        // wave64-correct on ROCm/CDNA and is out of scope for this port; only
+        // the default StdGPU backend is validated here.
+        backends.push_back(core::HashBackendType::Slab);
+#endif
+        backends.push_back(core::HashBackendType::StdGPU);
+    } else if (device.IsSYCL()) {
+        backends.push_back(core::HashBackendType::Default);
+    } else {
+        backends.push_back(core::HashBackendType::TBB);
+    }
+
+    const int n = 20000;
+    const int slots = 2;
+    const int init_capacity = slots;
+
+    HashData<int, int> data(n, slots);
+    core::Tensor keys(data.keys_, {n}, core::Int32, device);
+    core::Tensor values(data.vals_, {n}, core::Int32, device);
+
+    for (auto backend : backends) {
+        core::HashMap hashmap(init_capacity, core::Int32, {1}, core::Int32, {1},
+                              device, backend);
+
+        core::Tensor buf_indices, masks;
+        hashmap.Insert(keys, values, buf_indices, masks);
+        EXPECT_EQ(masks.To(core::Int64).Sum({0}).Item<int64_t>(), slots);
+        EXPECT_EQ(hashmap.Size(), slots);
+
+        std::vector<int> unique_keys(n - slots);
+        std::vector<int> unique_values(n - slots);
+        for (int i = 0; i < n - slots; ++i) {
+            unique_keys[i] = (i + slots) * data.k_factor_;
+            unique_values[i] = i + slots;
+        }
+        core::Tensor remaining_keys(unique_keys, {n - slots}, core::Int32,
+                                    device);
+        core::Tensor remaining_values(unique_values, {n - slots}, core::Int32,
+                                      device);
+        hashmap.Insert(remaining_keys, remaining_values, buf_indices, masks);
+        EXPECT_EQ(masks.To(core::Int64).Sum({0}).Item<int64_t>(), n - slots);
+        EXPECT_EQ(hashmap.Size(), n);
+    }
+}
+
 TEST_P(HashMapPermuteDevices, Reserve) {
     core::Device device = GetParam();
     std::vector<core::HashBackendType> backends;
@@ -276,6 +340,8 @@ TEST_P(HashMapPermuteDevices, Reserve) {
         backends.push_back(core::HashBackendType::Slab);
 #endif
         backends.push_back(core::HashBackendType::StdGPU);
+    } else if (device.IsSYCL()) {
+        backends.push_back(core::HashBackendType::Default);
     } else {
         backends.push_back(core::HashBackendType::TBB);
     }
@@ -335,6 +401,8 @@ TEST_P(HashMapPermuteDevices, Clear) {
         backends.push_back(core::HashBackendType::Slab);
 #endif
         backends.push_back(core::HashBackendType::StdGPU);
+    } else if (device.IsSYCL()) {
+        backends.push_back(core::HashBackendType::Default);
     } else {
         backends.push_back(core::HashBackendType::TBB);
     }
@@ -418,6 +486,8 @@ TEST_P(HashMapPermuteDevices, InsertComplexKeys) {
         backends.push_back(core::HashBackendType::Slab);
 #endif
         backends.push_back(core::HashBackendType::StdGPU);
+    } else if (device.IsSYCL()) {
+        backends.push_back(core::HashBackendType::Default);
     } else {
         backends.push_back(core::HashBackendType::TBB);
     }
@@ -482,6 +552,8 @@ TEST_P(HashMapPermuteDevices, MultivalueInsertion) {
         backends.push_back(core::HashBackendType::Slab);
 #endif
         backends.push_back(core::HashBackendType::StdGPU);
+    } else if (device.IsSYCL()) {
+        backends.push_back(core::HashBackendType::Default);
     } else {
         backends.push_back(core::HashBackendType::TBB);
     }
@@ -560,6 +632,8 @@ TEST_P(HashMapPermuteDevices, HashSet) {
         backends.push_back(core::HashBackendType::Slab);
 #endif
         backends.push_back(core::HashBackendType::StdGPU);
+    } else if (device.IsSYCL()) {
+        backends.push_back(core::HashBackendType::Default);
     } else {
         backends.push_back(core::HashBackendType::TBB);
     }

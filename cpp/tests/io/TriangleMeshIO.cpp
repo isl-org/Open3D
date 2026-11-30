@@ -1,7 +1,7 @@
 // ----------------------------------------------------------------------------
 // -                        Open3D: www.open3d.org                            -
 // ----------------------------------------------------------------------------
-// Copyright (c) 2018-2024 www.open3d.org
+// Copyright (c) 2018-2026 www.open3d.org
 // SPDX-License-Identifier: MIT
 // ----------------------------------------------------------------------------
 
@@ -47,6 +47,15 @@ TEST(TriangleMeshIO, AddTrianglesByEarClippingNonconvexPoly) {
     std::vector<unsigned int> indices{0, 1, 2, 3, 4};
 
     EXPECT_TRUE(io::AddTrianglesByEarClipping(*poly, indices));
+}
+
+TEST(TriangleMeshIO, AddTrianglesByEarClippingRejectsOutOfRangeIndex) {
+    geometry::TriangleMesh mesh;
+    mesh.vertices_.resize(3);
+    std::vector<unsigned int> indices{0, 1, 3};
+
+    EXPECT_FALSE(io::AddTrianglesByEarClipping(mesh, indices));
+    EXPECT_TRUE(mesh.triangles_.empty());
 }
 
 }  // namespace tests

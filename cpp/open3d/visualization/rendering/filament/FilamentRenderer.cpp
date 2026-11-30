@@ -1,7 +1,7 @@
 // ----------------------------------------------------------------------------
 // -                        Open3D: www.open3d.org                            -
 // ----------------------------------------------------------------------------
-// Copyright (c) 2018-2024 www.open3d.org
+// Copyright (c) 2018-2026 www.open3d.org
 // SPDX-License-Identifier: MIT
 // ----------------------------------------------------------------------------
 
@@ -34,6 +34,8 @@
 #pragma warning(pop)
 #endif  // _MSC_VER
 
+#include <vector>
+
 #include "open3d/core/Tensor.h"
 #include "open3d/utility/Logging.h"
 #include "open3d/visualization/rendering/filament/FilamentCamera.h"
@@ -47,6 +49,25 @@
 namespace open3d {
 namespace visualization {
 namespace rendering {
+
+namespace {
+
+bool ShouldRunGaussianSplatPipeline(
+        const GaussianSplatRenderer* renderer,
+        const std::unordered_map<REHandle_abstract,
+                                 std::unique_ptr<FilamentScene>>& scenes) {
+    if (!renderer || !renderer->HasUsableBackend()) {
+        return false;
+    }
+    for (const auto& [handle, scene] : scenes) {
+        if (scene->HasGaussianSplatGeometry()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
 
 FilamentRenderer::FilamentRenderer(filament::Engine& engine,
                                    void* native_drawable,
@@ -154,9 +175,9 @@ void FilamentRenderer::SetOnAfterDraw(std::function<void()> callback) {
     on_after_draw_ = callback;
 }
 
-void FilamentRenderer::SetOnAppleGaussianCompositeComplete(
+void FilamentRenderer::SetOnGaussianCompositeComplete(
         std::function<void()> callback) {
-    on_apple_gaussian_composite_complete_ = std::move(callback);
+    on_gaussian_composite_complete_ = std::move(callback);
 }
 
 void FilamentRenderer::UpdateSwapChain() {
@@ -172,6 +193,10 @@ void FilamentRenderer::UpdateBitmapSwapChain(int width, int height) {
 }
 
 void FilamentRenderer::BeginFrame() {
+    const bool run_gs_pipeline = ShouldRunGaussianSplatPipeline(
+            gaussian_splat_renderer_.get(), scenes_);
+    rendered_views_.clear();
+
     // We will complete render to buffer requests first
     if (!buffer_renderers_.empty()) {
         for (auto& br : buffer_renderers_) {
@@ -190,38 +215,34 @@ void FilamentRenderer::BeginFrame() {
     }
 
     if (gaussian_splat_renderer_) {
-        gaussian_splat_renderer_->BeginFrame();
-#if !defined(__APPLE__)
-        // Drain any pending Filament (OpenGL) work before the geometry pass
-        // begins. Filament renders on its own driver thread with an OpenGL
-        // backend; flushAndWait() enqueues glFinish() there and blocks until
-        // it completes. This ensures the shared interop textures from the
-        // previous frame are no longer in use by the GL driver before Vulkan
-        // compute overwrites them. (Vulkan and Filament run independent queues;
-        // there is no shared queue between them.)
-        engine_.flushAndWait();
-#endif
+        if (run_gs_pipeline) {
+            // Drain the previous Filament frame before GS submits directly to
+            // a Vulkan queue that may be shared with Filament.
+            engine_.flushAndWait();
 
-        // Dispatch Gaussian splat geometry work before Filament's beginFrame
-        // so our queue submissions do not conflict with Filament's frame.
-        //
-        // Build live_views from ALL views that must not be pruned: scene views
-        // (including cached-but-inactive ones) AND active buffer-renderer views
-        // whose capture is still pending.  Buffer-renderer views must be added
-        // BEFORE PruneOutputs() so their outputs are not destroyed mid-capture.
-        std::unordered_set<const FilamentView*> live_views;
-        for ([[maybe_unused]] const auto& [handle, scene] : scenes_) {
-            scene->ForEachView([&live_views](const FilamentView& view) {
-                live_views.insert(&view);
-            });
-            scene->ForEachActiveView([this, &scene](FilamentView& view) {
-                gaussian_splat_renderer_->RenderGeometryStage(view, *scene);
-            });
+            // Dispatch Gaussian splat geometry work before Filament's
+            // beginFrame
+            // so our queue submissions do not conflict with Filament's frame.
+            //
+            // Build live_views from ALL views that must not be pruned: scene
+            // views (including cached-but-inactive ones) AND active
+            // buffer-renderer views whose capture is still pending.
+            // Buffer-renderer views must be added BEFORE PruneOutputs() so
+            // their outputs are not destroyed mid-capture.
+            std::unordered_set<const FilamentView*> live_views;
+            for ([[maybe_unused]] const auto& [handle, scene] : scenes_) {
+                scene->ForEachView([&live_views](const FilamentView& view) {
+                    live_views.insert(&view);
+                });
+                scene->ForEachViewToRender([this, &scene](FilamentView& view) {
+                    gaussian_splat_renderer_->RenderGeometryStage(view, *scene);
+                });
+            }
+            for (const auto& br : buffer_renderers_) {
+                live_views.insert(static_cast<FilamentView*>(&br->GetView()));
+            }
+            gaussian_splat_renderer_->PruneOutputs(live_views);
         }
-        for (const auto& br : buffer_renderers_) {
-            live_views.insert(static_cast<FilamentView*>(&br->GetView()));
-        }
-        gaussian_splat_renderer_->PruneOutputs(live_views);
     }
 
     frame_started_ = renderer_->beginFrame(swap_chain_);
@@ -231,22 +252,29 @@ void FilamentRenderer::Draw() {
     if (frame_started_) {
         // Draw 3D scenes into textures
         for ([[maybe_unused]] const auto& [handle, scene] : scenes_) {
-            scene->Draw(*renderer_);
+            scene->Draw(*renderer_, rendered_views_);
         }
 
         // Non-Apple backends composite into the overlay during the current
         // frame. Apple runs the composite stage after endFrame() so the Metal
         // depth texture is fully produced before compute samples it.
 #if !defined(__APPLE__)
-        if (gaussian_splat_renderer_) {
-            // Wait for Filament's OpenGL scene draw to finish so the shared
+        if (ShouldRunGaussianSplatPipeline(gaussian_splat_renderer_.get(),
+                                           scenes_)) {
+            // Wait for Filament's Vulkan scene draw to finish so the shared
             // depth texture is fully written before the composite pass reads
             // it.
             engine_.flushAndWait();
-            for ([[maybe_unused]] const auto& [handle, scene] : scenes_) {
-                scene->ForEachActiveView([this](FilamentView& view) {
-                    gaussian_splat_renderer_->RenderCompositeStage(view);
-                });
+            bool output_became_ready = false;
+            for (FilamentView* view : rendered_views_) {
+                gaussian_splat_renderer_->RequestCompositeForView(*view);
+                gaussian_splat_renderer_->RenderCompositeStage(*view);
+                output_became_ready |=
+                        gaussian_splat_renderer_
+                                ->ConsumeOutputReadyRedrawRequest(*view);
+            }
+            if (output_became_ready && on_gaussian_composite_complete_) {
+                on_gaussian_composite_complete_();
             }
         }
 #endif
@@ -255,7 +283,8 @@ void FilamentRenderer::Draw() {
         // will draw the textures as an image, and this way we will have the
         // current frame's content from above.
         if (gui_scene_) {
-            gui_scene_->Draw(*renderer_);
+            std::vector<FilamentView*> gui_rendered_views;
+            gui_scene_->Draw(*renderer_, gui_rendered_views);
         }
 
         if (on_after_draw_) {
@@ -268,7 +297,8 @@ void FilamentRenderer::EndFrame() {
     if (frame_started_) {
         renderer_->endFrame();
 #if defined(__APPLE__)
-        if (gaussian_splat_renderer_) {
+        if (ShouldRunGaussianSplatPipeline(gaussian_splat_renderer_.get(),
+                                           scenes_)) {
             // endFrame() commits Filament's Metal command buffer. Our
             // composite CB, committed below on the same queue, will
             // execute after Filament's render — guaranteeing the depth
@@ -276,15 +306,30 @@ void FilamentRenderer::EndFrame() {
             // stalls the main thread behind expensive geometry compute
             // CBs that are ahead in the queue.
             bool any_composite = false;
-            for ([[maybe_unused]] const auto& [handle, scene] : scenes_) {
-                scene->ForEachActiveView([this,
-                                          &any_composite](FilamentView& view) {
-                    gaussian_splat_renderer_->RenderCompositeStage(view);
-                    any_composite = true;
-                });
+            bool output_became_ready = false;
+            for (FilamentView* view : rendered_views_) {
+                any_composite |=
+                        gaussian_splat_renderer_->RenderCompositeStage(*view);
+                output_became_ready |=
+                        gaussian_splat_renderer_
+                                ->ConsumeOutputReadyRedrawRequest(*view);
+                if (gaussian_splat_renderer_->ConsumeFollowupSceneRenderRequest(
+                            *view)) {
+                    for (const auto& [handle, scene] : scenes_) {
+                        if (scene->SetRenderOnce(*view)) {
+                            // The first composite after target recreation can
+                            // be incomplete. Rerun both GS stages with the
+                            // cached scene render that the redraw will consume.
+                            gaussian_splat_renderer_->RequestRedrawForView(
+                                    *view);
+                            break;
+                        }
+                    }
+                }
             }
-            if (any_composite && on_apple_gaussian_composite_complete_) {
-                on_apple_gaussian_composite_complete_();
+            if ((any_composite || output_became_ready) &&
+                on_gaussian_composite_complete_) {
+                on_gaussian_composite_complete_();
             }
         }
 #endif
@@ -300,6 +345,11 @@ namespace {
 struct UserData {
     std::function<void(std::shared_ptr<core::Tensor>)> callback;
     std::shared_ptr<core::Tensor> image;
+#if defined(__APPLE__)
+    // Metal readPixels only supports RGBA; points at
+    // FilamentRenderer::read_pixels_rgba_buffer_, stripped to RGB below.
+    std::vector<uint8_t>* rgba_buffer;
+#endif
 
     UserData(std::function<void(std::shared_ptr<core::Tensor>)> cb,
              std::shared_ptr<core::Tensor> img)
@@ -308,6 +358,16 @@ struct UserData {
 
 void ReadPixelsCallback(void*, size_t, void* user) {
     auto* user_data = static_cast<UserData*>(user);
+#if defined(__APPLE__)
+    const uint8_t* src = user_data->rgba_buffer->data();
+    uint8_t* dst = user_data->image->GetDataPtr<uint8_t>();
+    const int64_t n_pixels = user_data->image->NumElements() / 3;
+    for (int64_t i = 0; i < n_pixels; ++i) {
+        dst[i * 3 + 0] = src[i * 4 + 0];
+        dst[i * 3 + 1] = src[i * 4 + 1];
+        dst[i * 3 + 2] = src[i * 4 + 2];
+    }
+#endif
     user_data->callback(user_data->image);
     delete user_data;
 }
@@ -320,7 +380,6 @@ void FilamentRenderer::RequestReadPixels(
         std::function<void(std::shared_ptr<core::Tensor>)> callback) {
     core::SizeVector shape{height, width, 3};
     core::Dtype dtype = core::UInt8;
-    int64_t nbytes = shape.NumElements() * dtype.ByteSize();
 
     auto image = std::make_shared<core::Tensor>(shape, dtype);
     auto* user_data = new UserData(callback, image);
@@ -328,9 +387,24 @@ void FilamentRenderer::RequestReadPixels(
     using namespace filament;
     using namespace backend;
 
+#if defined(__APPLE__)
+    // Metal lacks native RGB readback; reuse a persistent RGBA scratch
+    // buffer (EndFrame() flushes before the next Draw() reuses it).
+    const size_t nbytes = static_cast<size_t>(width) * height * 4;
+    if (read_pixels_rgba_buffer_.size() != nbytes) {
+        read_pixels_rgba_buffer_.resize(nbytes);
+    }
+    user_data->rgba_buffer = &read_pixels_rgba_buffer_;
+    PixelBufferDescriptor pd(read_pixels_rgba_buffer_.data(), nbytes,
+                             PixelDataFormat::RGBA, PixelDataType::UBYTE,
+                             ReadPixelsCallback, user_data);
+#else
+    // GL/Vulkan read RGB+UBYTE directly into the tensor.
+    int64_t nbytes = shape.NumElements() * dtype.ByteSize();
     PixelBufferDescriptor pd(image->GetDataPtr(), nbytes, PixelDataFormat::RGB,
                              PixelDataType::UBYTE, ReadPixelsCallback,
                              user_data);
+#endif
     renderer_->readPixels(0, 0, width, height, std::move(pd));
     needs_wait_after_draw_ = true;
 }

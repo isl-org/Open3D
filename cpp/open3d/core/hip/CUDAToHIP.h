@@ -71,6 +71,9 @@ __host__ __device__ __forceinline__ int __ffs(unsigned long long x) {
 #endif
 }
 
+// CUDA's device-side __trap() has no HIP counterpart by that name.
+#define __trap() __builtin_trap()
+
 // CUDA runtime symbols used by the core GPU sources, mapped to their HIP
 // equivalents. Only the symbols the build actually references are listed.
 #define CUDA_VERSION 9000  // gate the >=9000 *_sync paths in the FAISS sources
@@ -88,6 +91,13 @@ __host__ __device__ __forceinline__ int __ffs(unsigned long long x) {
 #define cudaStreamDestroy hipStreamDestroy
 #define cudaStreamQuery hipStreamQuery
 #define cudaStreamGetFlags hipStreamGetFlags
+#define cudaStreamWaitEvent hipStreamWaitEvent
+
+#define cudaEvent_t hipEvent_t
+#define cudaEventCreateWithFlags hipEventCreateWithFlags
+#define cudaEventDisableTiming hipEventDisableTiming
+#define cudaEventRecord hipEventRecord
+#define cudaEventDestroy hipEventDestroy
 
 #define cudaMalloc hipMalloc
 #define cudaFree hipFree

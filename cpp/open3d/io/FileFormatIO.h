@@ -1,7 +1,7 @@
 // ----------------------------------------------------------------------------
 // -                        Open3D: www.open3d.org                            -
 // ----------------------------------------------------------------------------
-// Copyright (c) 2018-2024 www.open3d.org
+// Copyright (c) 2018-2026 www.open3d.org
 // SPDX-License-Identifier: MIT
 // ----------------------------------------------------------------------------
 
@@ -33,6 +33,7 @@ FileGeometry ReadFileGeometryTypeOFF(const std::string& path);
 FileGeometry ReadFileGeometryTypePCD(const std::string& path);
 FileGeometry ReadFileGeometryTypePLY(const std::string& path);
 FileGeometry ReadFileGeometryTypeSPLAT(const std::string& path);
+FileGeometry ReadFileGeometryTypeSPZ(const std::string& path);
 FileGeometry ReadFileGeometryTypePTS(const std::string& path);
 FileGeometry ReadFileGeometryTypeSTL(const std::string& path);
 FileGeometry ReadFileGeometryTypeXYZ(const std::string& path);

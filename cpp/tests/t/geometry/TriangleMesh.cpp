@@ -1,7 +1,7 @@
 // ----------------------------------------------------------------------------
 // -                        Open3D: www.open3d.org                            -
 // ----------------------------------------------------------------------------
-// Copyright (c) 2018-2024 www.open3d.org
+// Copyright (c) 2018-2026 www.open3d.org
 // SPDX-License-Identifier: MIT
 // ----------------------------------------------------------------------------
 
@@ -19,6 +19,7 @@
 #include "open3d/core/TensorCheck.h"
 #include "open3d/geometry/LineSet.h"
 #include "open3d/t/geometry/PointCloud.h"
+#include "open3d/t/geometry/RaycastingScene.h"
 #include "open3d/t/io/ImageIO.h"
 #include "open3d/t/io/TriangleMeshIO.h"
 #include "open3d/visualization/utility/Draw.h"
@@ -32,6 +33,26 @@ INSTANTIATE_TEST_SUITE_P(
         TriangleMesh,
         TriangleMeshPermuteDevices,
         testing::ValuesIn(TriangleMeshPermuteDevices::TestCases()));
+
+TEST(TriangleMesh, RejectsOutOfRangeIndicesOnCPU) {
+    core::Tensor vertices = core::Tensor::Zeros({3, 3}, core::Float32);
+    for (int64_t invalid_index : {-1, 3}) {
+        t::geometry::TriangleMesh mesh(
+                vertices, core::Tensor::Init<int64_t>({{0, 1, invalid_index}}));
+        EXPECT_ANY_THROW(mesh.ComputeTriangleNormals());
+        EXPECT_ANY_THROW(mesh.ComputeTriangleAreas());
+    }
+}
+
+TEST(TriangleMesh, RaycastingSceneRejectsOutOfRangeIndices) {
+    t::geometry::RaycastingScene scene;
+    core::Tensor vertices = core::Tensor::Zeros({3, 3}, core::Float32);
+    core::Tensor triangles = core::Tensor::Init<uint32_t>({{0, 1, 3}});
+    EXPECT_ANY_THROW(scene.AddTriangles(vertices, triangles));
+
+    triangles = core::Tensor::Init<uint32_t>({{0, 1, 2}});
+    EXPECT_EQ(scene.AddTriangles(vertices, triangles), 0u);
+}
 
 TEST_P(TriangleMeshPermuteDevices, DefaultConstructor) {
     t::geometry::TriangleMesh mesh;
@@ -254,7 +275,6 @@ TEST_P(TriangleMeshPermuteDevices, Has) {
 
 TEST_P(TriangleMeshPermuteDevices, Transform) {
     core::Device device = GetParam();
-    if (device.IsSYCL()) GTEST_SKIP() << "Not Implemented!";
 
     t::geometry::TriangleMesh mesh(device);
     core::Tensor transformation = core::Tensor::Init<float>(
@@ -321,7 +341,6 @@ TEST_P(TriangleMeshPermuteDevices, Scale) {
 
 TEST_P(TriangleMeshPermuteDevices, Rotate) {
     core::Device device = GetParam();
-    if (device.IsSYCL()) GTEST_SKIP() << "Not Implemented!";
 
     t::geometry::TriangleMesh mesh(device);
     core::Tensor rotation = core::Tensor::Init<float>(
@@ -342,7 +361,6 @@ TEST_P(TriangleMeshPermuteDevices, Rotate) {
 
 TEST_P(TriangleMeshPermuteDevices, NormalizeNormals) {
     core::Device device = GetParam();
-    if (device.IsSYCL()) GTEST_SKIP() << "Not Implemented!";
 
     std::shared_ptr<open3d::geometry::TriangleMesh> mesh =
             open3d::geometry::TriangleMesh::CreateSphere(1.0, 3);
@@ -361,7 +379,6 @@ TEST_P(TriangleMeshPermuteDevices, NormalizeNormals) {
 
 TEST_P(TriangleMeshPermuteDevices, ComputeTriangleNormals) {
     core::Device device = GetParam();
-    if (device.IsSYCL()) GTEST_SKIP() << "Not Implemented!";
 
     std::shared_ptr<open3d::geometry::TriangleMesh> mesh =
             open3d::geometry::TriangleMesh::CreateSphere(1.0, 3);
@@ -377,7 +394,6 @@ TEST_P(TriangleMeshPermuteDevices, ComputeTriangleNormals) {
 
 TEST_P(TriangleMeshPermuteDevices, ComputeVertexNormals) {
     core::Device device = GetParam();
-    if (device.IsSYCL()) GTEST_SKIP() << "Not Implemented!";
 
     std::shared_ptr<open3d::geometry::TriangleMesh> mesh =
             open3d::geometry::TriangleMesh::CreateSphere(1.0, 3);
@@ -1271,7 +1287,6 @@ TEST_P(TriangleMeshPermuteDevices, SelectByIndex) {
 
 TEST_P(TriangleMeshPermuteDevices, RemoveUnreferencedVertices) {
     core::Device device = GetParam();
-    if (device.IsSYCL()) GTEST_SKIP() << "Not Implemented!";
 
     t::geometry::TriangleMesh mesh_empty{device};
 
@@ -1457,7 +1472,6 @@ TEST_P(TriangleMeshPermuteDevices, ProjectImagesToAlbedo) {
 
 TEST_P(TriangleMeshPermuteDevices, ComputeTriangleAreas) {
     core::Device device = GetParam();
-    if (device.IsSYCL()) GTEST_SKIP() << "Not Implemented!";
 
     t::geometry::TriangleMesh mesh_empty;
     EXPECT_NO_THROW(mesh_empty.ComputeTriangleAreas());
@@ -1481,7 +1495,6 @@ TEST_P(TriangleMeshPermuteDevices, ComputeTriangleAreas) {
 TEST_P(TriangleMeshPermuteDevices, RemoveNonManifoldEdges) {
     using ::testing::UnorderedElementsAreArray;
     core::Device device = GetParam();
-    if (device.IsSYCL()) GTEST_SKIP() << "Not Implemented!";
 
     t::geometry::TriangleMesh mesh_empty(device);
     EXPECT_TRUE(mesh_empty.RemoveNonManifoldEdges().IsEmpty());
@@ -1743,6 +1756,40 @@ TEST_P(TriangleMeshPermuteDevices, ComputeAmbientOcclusion) {
     // visualization::Draw({std::shared_ptr<t::geometry::TriangleMesh>(
     //                            &mesh, [](t::geometry::TriangleMesh*) {})},
     //                    "Mesh with AO texture");
+}
+
+// Device-agnostic parity check: normal/area kernels on any non-CPU device
+// (CUDA/SYCL) should match the CPU oracle on the same mesh.
+TEST_P(TriangleMeshPermuteDevices, BackendParityNormalsAndAreasMatchCPU) {
+    core::Device device = GetParam();
+    if (device.IsCPU()) {
+        GTEST_SKIP() << "CPU is the oracle for this parity check.";
+    }
+    const core::Device cpu("CPU:0");
+
+    t::geometry::TriangleMesh mesh_cpu =
+            t::geometry::TriangleMesh::CreateSphere(1.0, 4, core::Float32,
+                                                    core::Int64, cpu);
+    t::geometry::TriangleMesh mesh_other =
+            t::geometry::TriangleMesh::CreateSphere(1.0, 4, core::Float32,
+                                                    core::Int64, device);
+
+    mesh_cpu.ComputeTriangleNormals();
+    mesh_cpu.ComputeVertexNormals();
+    mesh_cpu.NormalizeNormals();
+    mesh_cpu.ComputeTriangleAreas();
+
+    mesh_other.ComputeTriangleNormals();
+    mesh_other.ComputeVertexNormals();
+    mesh_other.NormalizeNormals();
+    mesh_other.ComputeTriangleAreas();
+
+    EXPECT_TRUE(mesh_other.GetTriangleNormals().To(cpu).AllClose(
+            mesh_cpu.GetTriangleNormals(), 1e-4, 1e-4));
+    EXPECT_TRUE(mesh_other.GetVertexNormals().To(cpu).AllClose(
+            mesh_cpu.GetVertexNormals(), 1e-3, 1e-3));
+    EXPECT_TRUE(mesh_other.GetTriangleAttr("areas").To(cpu).AllClose(
+            mesh_cpu.GetTriangleAttr("areas"), 1e-4, 1e-4));
 }
 
 }  // namespace tests

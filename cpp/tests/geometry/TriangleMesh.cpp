@@ -1,14 +1,18 @@
 // ----------------------------------------------------------------------------
 // -                        Open3D: www.open3d.org                            -
 // ----------------------------------------------------------------------------
-// Copyright (c) 2018-2024 www.open3d.org
+// Copyright (c) 2018-2026 www.open3d.org
 // SPDX-License-Identifier: MIT
 // ----------------------------------------------------------------------------
 
 #include "open3d/geometry/TriangleMesh.h"
 
+#include <algorithm>
+#include <limits>
+
 #include "open3d/geometry/BoundingVolume.h"
 #include "open3d/geometry/PointCloud.h"
+#include "open3d/utility/Random.h"
 #include "tests/Tests.h"
 
 namespace open3d {
@@ -22,8 +26,8 @@ namespace tests {
 /// \param eq_triangle_vertex_order If true then triangles are only equal if the
 /// order of the vertices is the same. If false any permutation of the triangle
 /// indices is allowed.
-void ExpectMeshEQ(const open3d::geometry::TriangleMesh &mesh0,
-                  const open3d::geometry::TriangleMesh &mesh1,
+void ExpectMeshEQ(const open3d::geometry::TriangleMesh& mesh0,
+                  const open3d::geometry::TriangleMesh& mesh1,
                   double threshold = 1e-6,
                   bool eq_triangle_vertex_order = true) {
     ExpectEQ(mesh0.vertices_, mesh1.vertices_, threshold);
@@ -661,9 +665,9 @@ TEST(TriangleMesh, OperatorAdditionAssignment) {
     geometry::TriangleMesh temp_tm1 = tm1;
     geometry::TriangleMesh temp_tm2 = tm2;
     // Function to reset values of temp_tm0, temp_tm1 and temp_tm2
-    auto reset_values = [&tm0, &tm1, &tm2](geometry::TriangleMesh &temp_tm0,
-                                           geometry::TriangleMesh &temp_tm1,
-                                           geometry::TriangleMesh &temp_tm2) {
+    auto reset_values = [&tm0, &tm1, &tm2](geometry::TriangleMesh& temp_tm0,
+                                           geometry::TriangleMesh& temp_tm1,
+                                           geometry::TriangleMesh& temp_tm2) {
         temp_tm0 = tm0;
         temp_tm1 = tm1;
         temp_tm2 = tm2;
@@ -765,6 +769,42 @@ TEST(TriangleMesh, ComputeTriangleNormals) {
     tm.ComputeTriangleNormals();
 
     ExpectEQ(ref, tm.triangle_normals_);
+}
+
+TEST(TriangleMesh, RejectsOutOfRangeTriangleIndices) {
+    geometry::TriangleMesh mesh;
+    mesh.vertices_ = {Eigen::Vector3d(0, 0, 0), Eigen::Vector3d(1, 0, 0),
+                      Eigen::Vector3d(0, 1, 0)};
+    mesh.triangles_ = {Eigen::Vector3i(0, 1, 3)};
+    EXPECT_THROW(mesh.ComputeTriangleNormals(), std::runtime_error);
+    EXPECT_THROW(mesh.ComputeAdjacencyList(), std::runtime_error);
+    EXPECT_THROW(mesh.IsVertexManifold(), std::runtime_error);
+    EXPECT_THROW(mesh.SimplifyVertexClustering(1.0), std::runtime_error);
+    EXPECT_THROW(mesh.SimplifyQuadricDecimation(1, 0.0, 1.0),
+                 std::runtime_error);
+    EXPECT_THROW(mesh.SubdivideMidpoint(1), std::runtime_error);
+    EXPECT_THROW(mesh.SubdivideLoop(1), std::runtime_error);
+
+    mesh.triangles_ = {Eigen::Vector3i(0, 1, 2), Eigen::Vector3i(0, 1, 3)};
+    EXPECT_THROW(mesh.SubdivideMidpoint(1), std::runtime_error);
+
+    mesh.triangles_ = {Eigen::Vector3i(0, -1, 2)};
+    EXPECT_THROW(mesh.ComputeTriangleNormals(), std::runtime_error);
+    EXPECT_THROW(mesh.ComputeAdjacencyList(), std::runtime_error);
+    EXPECT_THROW(mesh.IsVertexManifold(), std::runtime_error);
+}
+
+TEST(TriangleMesh, SubdivideMidpointWithNoIterationsReturnsCopy) {
+    geometry::TriangleMesh mesh;
+    mesh.vertices_ = {Eigen::Vector3d(0, 0, 0), Eigen::Vector3d(1, 0, 0),
+                      Eigen::Vector3d(0, 1, 0)};
+    mesh.triangles_ = {Eigen::Vector3i(0, 1, 2)};
+
+    for (int iterations : {0, -1}) {
+        const auto subdivided = mesh.SubdivideMidpoint(iterations);
+        EXPECT_EQ(subdivided->vertices_.size(), mesh.vertices_.size());
+        EXPECT_EQ(subdivided->triangles_.size(), mesh.triangles_.size());
+    }
 }
 
 TEST(TriangleMesh, ComputeVertexNormals) {
@@ -1110,6 +1150,77 @@ TEST(TriangleMesh, SamplePointsUniformly) {
     }
 }
 
+TEST(TriangleMesh, SamplePointsPoissonDisk) {
+    // Empty mesh should throw
+    auto mesh_empty = geometry::TriangleMesh();
+    EXPECT_THROW(mesh_empty.SamplePointsPoissonDisk(100), std::runtime_error);
+
+    // Simple triangle mesh in z=0 plane: (0,0,0), (1,0,0), (0,1,0)
+    std::vector<Eigen::Vector3d> vertices = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+    std::vector<Eigen::Vector3i> triangles = {{0, 1, 2}};
+
+    auto mesh_simple = geometry::TriangleMesh();
+    mesh_simple.vertices_ = vertices;
+    mesh_simple.triangles_ = triangles;
+
+    size_t n_points = 100;
+    utility::random::Seed(0);
+    auto pcd = mesh_simple.SamplePointsPoissonDisk(n_points);
+    EXPECT_EQ(pcd->points_.size(), n_points);
+    EXPECT_TRUE(pcd->colors_.size() == 0);
+    EXPECT_TRUE(pcd->normals_.size() == 0);
+
+    // All points must lie on the triangle surface (z=0, x>=0, y>=0, x+y<=1)
+    for (size_t i = 0; i < pcd->points_.size(); ++i) {
+        const auto& p = pcd->points_[i];
+        EXPECT_NEAR(p(2), 0.0, 1e-10);
+        EXPECT_GE(p(0), -1e-10);
+        EXPECT_GE(p(1), -1e-10);
+        EXPECT_LE(p(0) + p(1), 1.0 + 1e-10);
+    }
+
+    // Poisson disk property: minimum pairwise distance should be > 0
+    // (points are spread apart, not clustered)
+    double min_dist = std::numeric_limits<double>::max();
+    for (size_t i = 0; i < pcd->points_.size(); ++i) {
+        for (size_t j = i + 1; j < pcd->points_.size(); ++j) {
+            double d = (pcd->points_[i] - pcd->points_[j]).norm();
+            min_dist = std::min(min_dist, d);
+        }
+    }
+    // For 100 points on a triangle with area 0.5, the theoretical Poisson disk
+    // radius is r = 2*sqrt(area/n / (2*sqrt(3))) ≈ 0.057. After sample
+    // elimination the actual minimum distance should be a meaningful fraction
+    // of that. We just check it's not degenerate (> 0.01).
+    EXPECT_GT(min_dist, 0.01);
+
+    // With vertex colors and normals
+    std::vector<Eigen::Vector3d> colors = {{1, 0, 0}, {1, 0, 0}, {1, 0, 0}};
+    std::vector<Eigen::Vector3d> normals = {{0, 1, 0}, {0, 1, 0}, {0, 1, 0}};
+    mesh_simple.vertex_colors_ = colors;
+    mesh_simple.vertex_normals_ = normals;
+    utility::random::Seed(0);
+    pcd = mesh_simple.SamplePointsPoissonDisk(n_points);
+    EXPECT_EQ(pcd->points_.size(), n_points);
+    EXPECT_EQ(pcd->colors_.size(), n_points);
+    EXPECT_EQ(pcd->normals_.size(), n_points);
+
+    for (size_t pidx = 0; pidx < n_points; ++pidx) {
+        ExpectEQ(pcd->colors_[pidx], Eigen::Vector3d(1, 0, 0));
+        ExpectEQ(pcd->normals_[pidx], Eigen::Vector3d(0, 1, 0));
+    }
+
+    // With triangle normals
+    utility::random::Seed(0);
+    pcd = mesh_simple.SamplePointsPoissonDisk(n_points, 5, nullptr, true);
+    EXPECT_EQ(pcd->points_.size(), n_points);
+    EXPECT_EQ(pcd->normals_.size(), n_points);
+
+    for (size_t pidx = 0; pidx < n_points; ++pidx) {
+        ExpectEQ(pcd->normals_[pidx], Eigen::Vector3d(0, 0, 1));
+    }
+}
+
 TEST(TriangleMesh, FilterSharpen) {
     auto mesh = std::make_shared<geometry::TriangleMesh>();
     mesh->vertices_ = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {-1, 0, 0}, {0, -1, 0}};
@@ -1155,10 +1266,14 @@ TEST(TriangleMesh, FilterSmoothLaplacian) {
     auto mesh = std::make_shared<geometry::TriangleMesh>();
     mesh->vertices_ = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {-1, 0, 0}, {0, -1, 0}};
     mesh->triangles_ = {{0, 1, 2}, {0, 2, 3}, {0, 3, 4}, {0, 4, 1}};
+    const auto triangles_ref = mesh->triangles_;
+    const size_t vertex_count = mesh->vertices_.size();
 
     mesh = mesh->FilterSmoothLaplacian(1, 0.5);
     std::vector<Eigen::Vector3d> ref1 = {
             {0, 0, 0}, {0.5, 0, 0}, {0, 0.5, 0}, {-0.5, 0, 0}, {0, -0.5, 0}};
+    EXPECT_EQ(mesh->vertices_.size(), vertex_count);
+    ExpectEQ(mesh->triangles_, triangles_ref);
     ExpectEQ(mesh->vertices_, ref1, 1e-3);
 
     mesh = mesh->FilterSmoothLaplacian(10, 0.5);
@@ -1167,6 +1282,8 @@ TEST(TriangleMesh, FilterSmoothLaplacian) {
                                          {0, 0.000488, 0},
                                          {-0.000488, 0, 0},
                                          {0, -0.000488, 0}};
+    EXPECT_EQ(mesh->vertices_.size(), vertex_count);
+    ExpectEQ(mesh->triangles_, triangles_ref);
     ExpectEQ(mesh->vertices_, ref2, 1e-3);
 }
 
@@ -1174,6 +1291,8 @@ TEST(TriangleMesh, FilterSmoothTaubin) {
     auto mesh = std::make_shared<geometry::TriangleMesh>();
     mesh->vertices_ = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {-1, 0, 0}, {0, -1, 0}};
     mesh->triangles_ = {{0, 1, 2}, {0, 2, 3}, {0, 3, 4}, {0, 4, 1}};
+    const auto triangles_ref = mesh->triangles_;
+    const size_t vertex_count = mesh->vertices_.size();
 
     mesh = mesh->FilterSmoothTaubin(1, 0.5, -0.53);
     std::vector<Eigen::Vector3d> ref1 = {{0, 0, 0},
@@ -1181,6 +1300,8 @@ TEST(TriangleMesh, FilterSmoothTaubin) {
                                          {0, 0.765, 0},
                                          {-0.765, 0, 0},
                                          {0, -0.765, 0}};
+    EXPECT_EQ(mesh->vertices_.size(), vertex_count);
+    ExpectEQ(mesh->triangles_, triangles_ref);
     ExpectEQ(mesh->vertices_, ref1, 1e-4);
 
     mesh = mesh->FilterSmoothTaubin(10, 0.5, -0.53);
@@ -1189,6 +1310,8 @@ TEST(TriangleMesh, FilterSmoothTaubin) {
                                          {0, 0.052514, 0},
                                          {-0.052514, 0, 0},
                                          {0, -0.052514, 0}};
+    EXPECT_EQ(mesh->vertices_.size(), vertex_count);
+    ExpectEQ(mesh->triangles_, triangles_ref);
     ExpectEQ(mesh->vertices_, ref2, 1e-4);
 }
 
@@ -2325,24 +2448,50 @@ TEST(TriangleMesh, CreateFromPointCloudPoisson) {
 
     std::shared_ptr<geometry::TriangleMesh> mesh_es;
     std::vector<double> densities_es;
-#if __APPLE__
-    // TODO: To be investigated.
-    //
-    // macOS could sometimes be stuck on this test. Examples:
-    // - https://github.com/isl-org/Open3D/runs/844549493#step:6:3150
-    // - https://github.com/isl-org/Open3D/runs/741891346#step:5:3146
-    // - https://github.com/isl-org/Open3D/runs/734021844#step:5:3169
-    //
-    // We suspect that this is related to threading. Here we set n_threads=1,
-    // and if the macOS CI still stuck on this test occasionally, we might need
-    // to look somewhere else.
-    std::tie(mesh_es, densities_es) =
-            geometry::TriangleMesh::CreateFromPointCloudPoisson(
-                    pcd, 2, 0, 1.1f, false, /*n_threads=*/1);
-#else
     std::tie(mesh_es, densities_es) =
             geometry::TriangleMesh::CreateFromPointCloudPoisson(pcd, 2);
+
+    // Poisson extraction can choose either diagonal for this coplanar quad.
+    auto alternate_triangles = mesh_gt.triangles_;
+    auto replace_triangle = [&alternate_triangles](const Eigen::Vector3i& from,
+                                                   const Eigen::Vector3i& to) {
+        auto triangle = std::find_if(
+                alternate_triangles.begin(), alternate_triangles.end(),
+                [&from](const Eigen::Vector3i& candidate) {
+                    return (candidate.array() == from.array()).all();
+                });
+        if (triangle == alternate_triangles.end()) {
+            return false;
+        }
+        *triangle = to;
+        return true;
+    };
+#if defined(__APPLE__) && defined(__arm64__)
+    ASSERT_TRUE(replace_triangle({44, 45, 50}, {44, 32, 50}));
+    ASSERT_TRUE(replace_triangle({45, 32, 50}, {44, 45, 32}));
+#else
+    ASSERT_TRUE(replace_triangle({44, 32, 50}, {44, 45, 50}));
+    ASSERT_TRUE(replace_triangle({44, 45, 32}, {45, 32, 50}));
 #endif
+    auto triangles_equal = [](const std::vector<Eigen::Vector3i>& triangles0,
+                              const std::vector<Eigen::Vector3i>& triangles1) {
+        return triangles0.size() == triangles1.size() &&
+               std::equal(triangles0.begin(), triangles0.end(),
+                          triangles1.begin(),
+                          [](const Eigen::Vector3i& triangle0,
+                             const Eigen::Vector3i& triangle1) {
+                              return (triangle0.array() == triangle1.array())
+                                      .all();
+                          });
+    };
+    const bool matches_expected =
+            triangles_equal(mesh_es->triangles_, mesh_gt.triangles_);
+    const bool matches_alternate =
+            triangles_equal(mesh_es->triangles_, alternate_triangles);
+    ASSERT_TRUE(matches_expected || matches_alternate);
+    if (matches_alternate) {
+        mesh_gt.triangles_ = alternate_triangles;
+    }
 
     ExpectMeshEQ(*mesh_es, mesh_gt, 1e-4);
     ExpectEQ(densities_es, densities_gt, 1e-4);

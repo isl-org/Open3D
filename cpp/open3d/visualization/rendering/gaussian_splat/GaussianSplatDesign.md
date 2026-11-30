@@ -9,8 +9,14 @@ lets the composite shader reject splats behind Filament-rendered mesh geometry f
 per-splat occlusion.  Multiple Gaussian scenes are supported.  The full pipeline also runs in
 offscreen `RenderToImage` / `RenderToDepthImage` captures.
 
-**Supported platforms**: Linux X11/GLX (including Wayland via XWayland),
-Windows/WGL, macOS/Metal.
+
+**Renderer backend**: Pure Vulkan on non-Apple platforms (GPU compute and the
+Filament Vulkan backend share one `VkDevice`), Metal on macOS. The former
+GL-Vulkan interop path (`GL_EXT_memory_object` export/import) has been replaced
+with direct Vulkan image sharing through Filament's `importTextureR()` API.
+
+**Image coordinates**: Metal and Vulkan output textures use a top-left origin,
+matching Filament's displayed image coordinates.
 
 ---
 
@@ -71,49 +77,113 @@ reversed-Z convention for downstream readback compatibility.
 
 The pipeline splits into two GPU stages: Stage A (projection + sort) and Stage B (composite).
 
-**Non-Apple** (Filament OpenGL + Vulkan compute):
+**Vulkan**:
 
-Filament uses an **OpenGL** backend — the only zero-copy texture-sharing path on
-Linux/Windows.  GS compute runs on a separate **Vulkan** compute queue.  Stage A is submitted
-fire-and-forget (no CPU wait) so Vulkan geometry overlaps Filament rasterization.  Stage B
-runs after Filament completes because it needs the scene depth.
+Open3D creates the Vulkan instance, physical device, logical device, and queues,
+then passes Filament a layout-compatible shared-context record at
+`Engine::create()`. Filament renders meshes into an imported RGBA16F Vulkan
+colour attachment and writes the paired imported D32F depth attachment. GS
+compute uses queue 0; Filament uses queue 1 when the queue family exposes two
+queues (otherwise both use queue 0). Stage A is submitted before Filament's
+scene draw; Stage B waits until the depth attachment is ready, then composites
+splats into the same colour image.
 
 ```
 BeginFrame:
-  1. GaussianSplatRenderer::BeginFrame()
-  2. engine_.flushAndWait()    -- drain prior Filament (GL) work; shared textures idle
-  3. Stage A (geometry)        -- VK Submit + fence signal, NO CPU WAIT (fire-and-forget)
-  4. renderer_->beginFrame()
+  1. engine_.flushAndWait()    -- drain prior Filament Vulkan work
+  2. Stage A (geometry)        -- VK Submit + fence signal, NO CPU WAIT (fire-and-forget)
+  3. renderer_->beginFrame()
 
 Draw:
-  5. Filament scene draw       -- writes depth to shared GL depth texture
-  6. engine_.flushAndWait()    -- depth ready for composite
-  7. WaitForGeometryPass()     -- VK fence wait (usually no-op; geometry done during step 5)
-  8. Stage B (composite)       -- VK Submit + wait; writes GS RGBA16F
-  9. ImGui                     -- base + splat overlay
+  4. Filament scene draw       -- writes mesh colour and depth to imported VkImages
+  5. engine_.flushAndWait()    -- depth ready for composite
+  6. WaitForGeometryPass()     -- VK fence wait (usually no-op; geometry done during step 4)
+  7. Stage B (composite)       -- VK Submit + wait; source-over blends splats in-place
+  8. ImGui                     -- presents the already-composited colour image once
 ```
 
 The two mandatory CPU stalls (`flushAndWait`) cannot be eliminated without modifying Filament.
 
 **Apple** (Metal): GS composite runs after `renderer_->endFrame()` on the same Metal queue
-ordering as Filament's submit.  The first `Draw()` shows the previous frame's composite;
-`SetOnAppleGaussianCompositeComplete` → `PostRedraw()` schedules a second draw so updated
-splats appear without a user input event.
+ordering as Filament's submit. The first `Draw()` shows the previous frame's composite.
+When a Metal output target is recreated, its first successful composite schedules one cached
+scene render, reruns the GS geometry and composite stages, and
+`SetOnGaussianCompositeComplete` posts the needed redraws. This produces a final same-target
+GS result before the overlay is presented after resize settles. It is a mitigation: splats are
+present after resize settles, but the overlay can still flicker while the window is being resized.
+The likely cause is transient target recreation and Metal depth/overlay handoff during rapid
+resize; that explanation is not yet verified as the complete cause of the flicker.
+
+Filament v1.76 requires swapchain `readPixels()` during an active frame. Therefore,
+`FilamentRenderToBuffer` keeps ordinary PBR readback between `beginFrame()` and
+`endFrame()`. A GS capture instead commits the Filament frame before Stage B, because
+the composite samples Filament's cached attachments; it waits for the composite before
+reading the completed output.
+
+On every backend, widgets record ImGui commands before the current frame produces its GS
+output. `SetOnGaussianCompositeComplete` -> `PostRedraw()` schedules a second draw so the
+newly valid overlay is sampled without a user input event.
+
+The shared colour image remains in `GENERAL` layout for both Filament's imported
+colour-attachment access and GS storage-image access. The output targets are
+created with storage, sampled, colour-attachment, and transfer-source usage.
 
 `FilamentRenderToBuffer::Render()` mirrors the same `#if defined(__APPLE__)` ordering.
 
 ### Depth-Aware Compositing (Zero-Copy)
 
-The GS compute context and Filament share the same GLX context group.  GL texture handles
-are valid in both contexts — no CPU copies.
+Open3D creates ordinary Vulkan images on Filament's shared device; Filament
+imports non-owning wrappers for them. No OpenGL context, exported memory object,
+or queue-family transfer to an external API is involved.
 
-**Shared depth texture**: a `GL_DEPTH_COMPONENT32F` texture is created in the helper
-context, imported into Filament as `DEPTH_ATTACHMENT | SAMPLEABLE`, and set as the view's
-depth attachment.  Filament writes depth; the composite shader reads it at binding 14.
+**Shared depth image**: a D32F image is imported as `DEPTH_ATTACHMENT |
+SAMPLEABLE` and installed as the view depth attachment. Filament writes reversed-Z
+depth; the composite shader samples it at binding 14 to reject splats behind mesh
+geometry.
 
-**Shared color texture**: a `GL_RGBA16F` texture is imported into Filament as `SAMPLEABLE`.
-The composite shader writes to it via `imageStore`.  ImGui blends it over the Filament scene
-color buffer (SrcAlpha / 1−SrcAlpha).
+#### Depth conventions
+
+Filament's `getProjectionMatrix()` uses an infinite far plane for the actual render
+projection, even when the camera has a finite culling far plane. Its reversed-Z depth
+therefore stores:
+
+$$
+z_{\mathrm{Filament}} = \frac{n}{d}
+$$
+
+where $n$ is the near plane and $d$ is positive view-space distance. The finite far
+plane is used for culling and for the GS normalized depth range, but it must not be
+used as the projection equation for decoding the sampled mesh depth.
+
+The composite shader converts the sampled depth into the GS convention with:
+
+$$
+L_{\mathrm{mesh}} = \operatorname{clamp}\left(
+\frac{n(1-z_{\mathrm{Filament}})}
+  {z_{\mathrm{Filament}}(f-n)}, 0, 1\right),
+\qquad
+L_{\mathrm{GS}} = \frac{d_{\mathrm{GS}}-n}{f-n}
+$$
+
+The inverse conversion used for GS depth output is:
+
+$$
+z_{\mathrm{GS}} = \frac{n}{n + L_{\mathrm{GS}}(f-n)}
+$$
+
+This mapping is implemented by `InverseToLinear01()` and `Linear01ToInverse()` in
+`gaussian_composite.comp`. A pixel with no GS hit writes `0.0`, the far/inactive
+sentinel, rather than encoding normalized depth `1.0` as a finite surface. The same
+infinite-far convention is required by `gaussian_depth_merge.comp`, which compares
+GS and Filament depth values directly in reversed-Z space.
+
+**Shared colour image**: an RGBA16F image is imported as `SAMPLEABLE |
+COLOR_ATTACHMENT | BLIT_SRC` and installed as the view colour attachment. The
+composite shader loads the mesh colour with `imageLoad`, applies premultiplied
+source-over blending, and stores the final colour back with `imageStore`.
+`FilamentView::GetColorBuffer()` returns this image, so Vulkan ImGui presents it
+once without a second splat overlay. Metal keeps its separate-overlay path until
+an equivalent imported writable view attachment is implemented and tested there.
 
 **MSAA**: disabled for GS views.  Filament asserts `!msaa.enabled || !hasSampleableDepth()`.
 3DGS uses Gaussian kernel anti-aliasing instead.
@@ -128,7 +198,7 @@ color buffer (SrcAlpha / 1−SrcAlpha).
   data and writes a bit-packed `visibility_mask` (1 bit per splat).
 
 `ShowGeometry` patches the object's mask slice in-place (no full rebuild) and calls
-`MarkGeometryChanged()`.  The project shader tests the mask bit before writing sort entries;
+the packed scene revision. The project shader tests the mask bit before writing sort entries;
 hidden splats produce no sort entries.
 
 ### Scene-Depth Fast Path
@@ -144,32 +214,66 @@ render-target re-setup is needed when mesh visibility toggles.
 - `EnableViewCaching(true)` for the offscreen view (valid Filament color buffer for zero-copy setup).
 - `RequestRedrawForView` before each `Render()` forces the GS pipeline to re-run even
   when the scene and camera are unchanged.
-- **Color readback**: two parallel `readPixels` (Filament RGBA+UBYTE, GS RGBA+FLOAT) then
-  a second `flushAndWait()`; CPU `BlendPremultipliedSplatOverRgb8` composites the overlay.
-- **Depth readback** (GL): `gaussian_depth_merge.comp` merges GS + Filament depth into a
-  normalised R16UI texture; `ReadMergedDepthToUint16Cpu` reads it via `glGetTexImage`.
-- **Metal constraint**: `readPixels` always uses RGBA+UBYTE (Metal has no native RGB format);
-  alpha is stripped when `n_channels_ == 3`.
+- **Viewport resize**: changing dimensions invalidates the old per-view GS render
+  targets before Filament replaces its cached attachments. The next draw recreates
+  size-matched targets and reruns both geometry and composite stages on Metal and Vulkan.
+- **Vulkan color readback**: Filament renders meshes and the composite shader blends splats
+  in-place into one shared RGBA16F image. `ReadColorToRGBA16FCpu` downloads that final image;
+  no Filament `readPixels` or CPU blend is used.
+- **Depth readback**: `gaussian_depth_merge.comp` merges GS + Filament depth into a
+  normalised R16UI texture. The focused test validates the resulting linear
+  view-space depth grid. Both inputs use Filament's infinite-far reversed-Z
+  convention before the merge. When manually written as PNG, float depth is
+  converted to a finite-depth `uint8` preview first.
+- **Metal constraint**: Metal keeps the separate overlay and CPU blend path. Its `readPixels`
+  always uses RGBA+UBYTE (Metal has no native RGB format); alpha is stripped when
+  `n_channels_ == 3`. The offscreen path reads the opaque cached Filament base and the
+  premultiplied RGBA16F splat overlay, then blends the overlay over the base on CPU.
 
-### Shared GL Context Strategy
+### Shared Vulkan Device Strategy (Linux/Windows)
 
-The compute context must be created **before** `Engine::create()`.  GLX/WGL context sharing
-is set at creation time and cannot be added retroactively.
+Both the GS compute pipeline and Filament now share the same VkDevice, eliminating
+GL-Vulkan interop entirely.  The compute context creates the VkInstance, VkPhysicalDevice,
+and VkDevice **before** `Engine::create()`, then passes a `FilamentVulkanSharedContext`
+record as Engine's `sharedContext` argument.  Filament uses the device it receives and
+does NOT destroy it on shutdown.  Because the GS pipeline requires this shared device,
+Gaussian splatting is unavailable when Filament runs its OpenGL backend.
 
-1. `FilamentEngine.cpp` calls `GaussianSplatOpenGLContext::GetInstance().InitializeStandalone()`
-2. `InitializeStandalone()` creates a hidden GLFW OpenGL 4.6 helper window.
-3. The native context handle is passed to `Engine::create()` as `sharedGLContext`.
-4. Filament's GL platform creates its own context sharing with that native handle
-   (`PlatformGLX` on Linux, `PlatformWGL` on Windows).
-5. Both contexts share the same GL object namespace; texture handles are valid in both.
+1. `FilamentEngine.cpp` calls `GaussianSplatVulkanContext::GetInstance().Initialize()`
+2. The context creates a headless Vulkan instance with `VK_KHR_surface`,
+   `VK_KHR_get_physical_device_properties2`, and platform surface extensions.
+3. Suitable physical devices are scored by type: discrete GPU (200),
+  integrated GPU (100), and CPU/software renderer (0). The first device with
+  the highest score is selected. Required:
+  Vulkan 1.3, a graphics+compute queue family, `VK_KHR_push_descriptor`, and
+  `VK_KHR_swapchain`, plus optimal-tiled RGBA16F storage-image support.
+4. Two queues from the same family: index 0 for GS compute, index 1 for Filament.
+   On single-queue GPUs both indices are 0 (mutual exclusion via existing
+   `flushAndWait()` bracketing).
+5. Synchronization2 is enabled (required by the GS pipeline).
+6. VMA is used for internal-only buffer allocations; shared GS depth/color images are
+   plain `VkImage` + `VkDeviceMemory` (no export).
+7. `GaussianSplatVulkanContext` returns a `FilamentVulkanSharedContext` with the
+   instance, physical device, logical device, graphics queue family index, and
+   Filament's queue index.  Filament's `Engine::create()` receives this via
+   `sharedContext` as an opaque `void*`, so only the field layout must match
+   `VulkanPlatform::VulkanSharedContext`.
+8. GS output images are created via `CreateImage()` and imported into Filament via
+   `FilamentResourceManager::CreateImportedTexture()` (which calls
+   `importTextureR()` on the Vulkan backend, now implemented to create a non-owning
+   `VulkanTexture` wrapper).
+
+On Linux, Vulkan surface creation uses the Xlib platform extension. Desktop X11
+and XWayland behavior remains an acceptance-test item; the local focused tests
+used GLFW's headless fallback.
 
 ### Backend Abstraction
 
 ```
 GaussianSplatRenderer::Backend (abstract)
-├── GaussianSplatVulkanBackend      — Linux + Windows (Vulkan compute; GL_EXT_memory_object
-│                                     for zero-copy with Filament OpenGL)
-├── GaussianSplatMetalBackend       — macOS (Metal compute)
+├── GaussianSplatVulkanBackend  — Linux + Windows (Vulkan compute + Filament
+│                                 Vulkan backend share same VkDevice)
+├── GaussianSplatMetalBackend   — macOS (Metal compute)
 └── GaussianSplatPlaceholderBackend — logs once per view, returns false
 ```
 
@@ -249,8 +353,8 @@ can treat `gl_SubgroupSize` as a constant.
 | Field | Meaning |
 |-------|---------|
 | `scene.z` | Antialias flag (0 = off, 1 = density compensation) |
-| `limits.x` | Tile-entry capacity allocated for the frame |
-| `limits.y` | `RenderConfig::max_tiles_per_splat` |
+| `limits.x` | Tile-entry capacity allocated for the frame; `min(splat_count * RenderConfig::avg_tiles_per_splat, max_tile_entries_total)` — a statistical sizing estimate, not an enforced limit |
+| `limits.y` | `RenderConfig::max_tiles_per_splat`; enforced as a hard per-splat cap in `gaussian_project.comp` (see below). Decoupled from `limits.x`'s sizing estimate above |
 | `limits.z` | `RenderConfig::max_tile_entries_total` |
 | `limits.w` | $T$ (tile bit count for sort key split) |
 | `depth_range_and_flags.w` | 1.0 = scene depth present, 0.0 = absent |
@@ -296,19 +400,55 @@ $$\text{compensation} = \sqrt{\frac{\det(\Sigma_{\text{orig}})}{\det(\Sigma_{\te
 
 ### Runtime Capacity Limits and Error Flags
 
-`RenderConfig` exposes two runtime safety knobs:
+`RenderConfig` exposes three runtime safety knobs. `max_tiles_per_splat` (the enforced cap) and
+`avg_tiles_per_splat` (the buffer-sizing estimate) are **intentionally decoupled** — they used
+to be the same field, which forced a low cap (to keep buffers small) that visibly cropped
+large/close-up splats. Splitting them lets the cap be generous while keeping typical-scene
+memory use unchanged:
 
-- `max_tiles_per_splat` — per-splat budget for estimating sort buffer size.
+- `max_tiles_per_splat` (default 256) — hard per-splat cap on tile-entry count, enforced
+  directly in `gaussian_project.comp` (`ProjectGaussian`): if a splat's screen-space bbox would
+  cover more tiles than this, the splat is **culled entirely** (no sort entries are written for
+  it) rather than rendered from a smaller tile rectangle. 
+- `avg_tiles_per_splat` (default 32) — the expected *mean* tiles-per-splat for the scene, used
+  only to size the shared sort-entry buffers as `splat_count * avg_tiles_per_splat` (see
+  `PackGaussianViewParams`). It is a statistical estimate, not an enforced limit: individual
+  splats may legitimately use up to `max_tiles_per_splat` tiles. The write path in
+  `WriteSortEntries` bounds-checks every entry against the allocated capacity regardless, so an
+  actual mean higher than this estimate cannot overflow the buffer — it can only cause excess
+  entries to be dropped (bit 0 below) until the estimate is raised to match the scene.
 - `max_tile_entries_total` — hard ceiling for sort keys, values, and tile entries.
 
-Both are forwarded to shaders via `GaussianViewParams.limits`.
+All three are forwarded to shaders via `GaussianViewParams.limits` (`limits.x` = capacity from
+`avg_tiles_per_splat`, `limits.y` = `max_tiles_per_splat`, `limits.z` =
+`max_tile_entries_total`).
 
 GPU error bits in `counters_buf.error_flags`:
 
-- Bit 0: tile-entry overflow in the scatter pass; excess entries dropped.
+- Bit 0: tile-entry overflow in the scatter pass; excess entries dropped. This is the signal
+  that `avg_tiles_per_splat` underestimates the scene's real mean (or `splat_count *
+  avg_tiles_per_splat` itself exceeds `max_tile_entries_total`) — raise `avg_tiles_per_splat`
+  or `max_tile_entries_total`, not `max_tiles_per_splat`.
 - Bit 1: dispatch / sort count clamped in `gaussian_compute_dispatch_args.comp`.
+- Bit 2: `max_tiles_per_splat` cap in `ProjectGaussian` culled one or more splats whose tile
+  footprint exceeded the limit. Set via `atomicOr` right where the cull happens. Unlike bit 0,
+  this is not itself a buffer-overflow risk — it only means some (typically huge/close) splats
+  are missing from the image; raise `max_tiles_per_splat` to make them reappear.
 
-The pass runner downloads this bitmask once after GPU work and logs each warning once per view.
+The pass runner downloads this bitmask in `RunGaussianCompositePass`, immediately after
+`WaitForGeometryPass()` — the earliest point at which the geometry pass (which writes these
+counters) is guaranteed to have completed on the GPU. Reading any earlier (e.g. right after
+recording/submitting the geometry pass, as this code used to do) would observe a stale or
+previous-frame value on both the Vulkan and Metal backends and silently miss real overflow
+conditions. `GaussianSplatGpuContext::WaitForGeometryPass()` is implemented per backend: Vulkan
+CPU-waits on the geometry fence if still pending; Metal waits on the last committed geometry
+command buffer if not already complete.
+
+Warnings are logged once when a new error bit first appears, and then re-logged at most once
+every 5 seconds while the condition persists (`kGpuErrorRewarnInterval`), so a lingering issue
+(e.g. the camera staying too close to an oversized splat) stays visible instead of only warning
+once ever. Messages lead with the user-facing cause (camera too close / scene too dense) and
+action (move back, raise the near plane) before naming the underlying `MaterialRecord` knobs.
 
 ---
 
@@ -363,18 +503,15 @@ consistency even though the shader does not evaluate them.
 
 | Decision | Rationale |
 |----------|-----------|
-| Filament OpenGL backend on Linux/Windows | Only zero-copy texture-sharing path (via GL context group sharing). |
-| Standalone GL context before `Engine::create()` | GLX/WGL sharing is set at context creation time; cannot be added retroactively. Once Filament's driver thread owns its context, sharing is impossible. |
-| Force GLX on Linux (including Wayland sessions) | Filament v1.54.0 uses `PlatformGLX` unconditionally on Linux. An EGL context passed as `sharedGLContext` causes `glXQueryContext` to fail. `GLFW_PLATFORM_X11` is forced; XWayland provides GS functionality on all Wayland compositors. |
+| Filament Vulkan backend on non-Apple platforms | Zero-copy texture-sharing via a shared VkDevice. GS output images are imported into Filament with `importTextureR()`, eliminating GL_EXT_memory_object export/import, adapter steering, and VK_QUEUE_FAMILY_EXTERNAL ownership transfers. |
+| Headless Vulkan context before `Engine::create()` | The VkInstance, VkPhysicalDevice, and VkDevice must exist before Filament creates its own context.  Filament receives the shared device via Engine::create()'s sharedContext argument and does NOT destroy it. |
+| Vulkan surface extensions on Linux | The shared context enables `VK_KHR_xlib_surface` for Filament's Linux Vulkan surface path. The focused local tests use GLFW headless fallback; X11/XWayland desktop behavior is not yet validated. |
 | Vulkan compute instead of GL compute | GL compute shaders have limited/no subgroup support on Intel hardware. Vulkan compute provides full `VK_KHR_shader_subgroup` on all major vendors (NVIDIA, AMD, Intel), enabling subgroup-optimized sort and projection shaders. |
 | Fire-and-forget geometry stage | `EndGeometryPass()` submits the Vulkan command buffer and signals a fence without waiting.  Vulkan geometry overlaps Filament's `beginFrame()` and scene draw.  `WaitForGeometryPass()` before composite is typically a no-op because geometry finishes during Filament's draw. |
-| `VK_QUEUE_FAMILY_EXTERNAL` for GL–Vulkan handoff | Images shared with OpenGL via `EXT_external_memory` require queue-family ownership acquire/release in every composite command buffer (`VK_QUEUE_FAMILY_EXTERNAL` ↔ compute queue). `VK_QUEUE_FAMILY_IGNORED` is only valid without external APIs; using it for shared images causes `VK_ERROR_DEVICE_LOST` on strict drivers (Windows AMD/Intel). `engine_.flushAndWait()` provides CPU-side ordering but does not substitute for this GPU-side ownership transfer. |
-| `engine_.flushAndWait()` for synchronization with Filament | GL semaphore objects (`GL_EXT_semaphore`) are shared across contexts, but signal/wait commands must be issued on a specific context's command stream. We cannot inject these into Filament's driver thread without modifying Filament internals. CPU fence waits are the only viable synchronization mechanism. |
-| Acquire barrier uses `oldLayout = UNDEFINED` | Standard external-acquire pattern (Vulkan spec §12.7.4). We do not track the image's previous layout because Filament (OpenGL) manages it; treating it as undefined is always valid. |
-| Release barrier transitions to `GENERAL` | Releases ownership back to the external GL consumer without imposing a Vulkan layout constraint. |
-| Prefer graphics+compute queue family | The same hardware engine (Intel RCS, AMD GFX) as the OpenGL context. Dedicated compute-only queues (Intel CCS) can behave differently for the same SPIR-V and have caused hangs on some driver/hardware combos. |
-| Two-stage compute split (Stage A / Stage B) | Stage A (project + sort) can overlap Filament rasterization on the GPU. Stage B (composite) must wait for Filament's depth output. Splitting the submit is the minimum required for GPU-level overlap without modifying Filament. |
+| Same queue family for Filament + GS compute | Eliminates queue-family ownership transfers.  Two queue indices where available (index 0 = GS, index 1 = Filament).  On single-queue GPUs both indices are 0, with `flushAndWait()` providing mutual exclusion.  Both branches are exercised locally: NVIDIA RTX 3070 takes the two-queue path, Intel UHD CML GT2 the single-queue path. |
+| `engine_.flushAndWait()` for synchronization with Filament | Filament's driver-thread command stream is opaque; Open3D cannot inject semaphore operations into its submissions. CPU waits bracket GS dispatches so shared-image access is ordered. Removing those stalls requires a larger Filament synchronization API change. |
 | Shared sampleable depth texture | Zero-copy: Filament writes depth, composite reads it without any CPU staging. The MSAA restriction is acceptable because 3DGS uses Gaussian kernel anti-aliasing. |
+| Shared Vulkan color attachment | Open3D allocates an RGBA16F image with `STORAGE`, `COLOR_ATTACHMENT`, `SAMPLED`, and `TRANSFER_SRC` usage, then imports it into Filament as the view color attachment. The composite shader reads and writes this image in `GENERAL` layout, eliminating the Vulkan offscreen base readback and CPU blend. |
 | Scene depth always allocated | Avoids render-target topology changes when mesh visibility toggles; the composite shader gates occlusion via `depth_range_and_flags.w` at runtime instead. |
 | Normalized linear depth for sort keys | Uniform $\Delta d$ per sort-key interval across the full depth range. Inverse depth gives a $1/d^2$ distribution crowding all key space near the camera. `floatBitsToUint` provides a free log-density tilt toward the near field. |
 | Dynamic T/D sort-key split | Adapts tile/depth bit allocation to the actual tile count. The sign-bit strip (always zero for `norm_depth` ∈ [0,1]) reclaims one free depth bit without cost. |
@@ -387,7 +524,38 @@ consistency even though the shader does not evaluate them.
 | Sigmoid applied CPU-side | Eliminates a per-splat per-frame transcendental `exp()` in the projection shader; computed once at packing time. |
 | Bit-packed visibility mask | 1 bit per splat (0.125 B/splat).  The project shader reads a single `uint32` word per 32 splats; masked splats write no sort entries. |
 | Pre-destroy invalidation on resize | `InvalidateGaussianSplatOutput()` tears down the GS render target before `FilamentView` frees `color_buffer_`, preventing use-after-free during maximize/resize. |
-| Metal `SetOnAppleGaussianCompositeComplete` + `PostRedraw` | Composite runs after `endFrame()`; without a `PostRedraw()`, the first frame shows no splats until the next user event.  The callback schedules a deferred redraw. |
+| `SetOnGaussianCompositeComplete` + `PostRedraw` | Widgets record texture commands before GS output is produced; without a follow-up draw, the first frame can show no splats until the next user event. The callback schedules one deferred redraw after a successful composite. |
+
+---
+
+## Future Work / TODO
+
+1. **Acceptance validation.** Run the interactive example, Vulkan validation
+  layers, Python visualization tests, patched prebuilt-Filament flow, and the
+  Windows/AMD/hybrid hardware matrix. The local evidence is limited to the
+  focused offscreen tests on headless Linux, on NVIDIA and Intel. Larger
+  viewports, multi-tile sorting, and the subgroup-heavy radix scatter path are
+  not covered at scale on Intel, which is the vendor that motivated the move
+  from GL compute to Vulkan compute.
+2. **Single-queue hardware.** Done for the focused tests: Intel UHD CML GT2
+  exposes one queue in family 0, so GS compute and Filament both use queue
+  index 0 and rely on `flushAndWait()` bracketing for mutual exclusion. The
+  focused tests pass there, byte-identical to the two-queue NVIDIA run.
+  Sustained interactive use on single-queue hardware is still unvalidated.
+3. **Metal parity.** Retain and test Metal's separate-overlay/CPU-blend path;
+  do not port Vulkan's imported writable colour attachment without dedicated
+  Metal coverage.
+  An experiment on Apple M3 Max attached the imported `RGBA16F` Metal color
+  texture as Filament's view color target and used the in-place composite path.
+  Although the generated Metal shader and command submission succeeded, the
+  shared texture read back as uniform `(1, 1, 1, 1)` and the focused splat
+  render output became all white, with or without `imageLoad`. The experiment
+  was reverted. We will not attempt to make the Metal and Vulkan paths common
+  through this approach; the separate Metal overlay path remains intentional
+  and avoids changes to the upstream Filament binary.
+4. **User shader callbacks.** Add user-provided shader callbacks to mimic Spark's
+   programmable rendering and shader-graph functionality, allowing user code to
+   modify splats or shading on the GPU.
 
 ---
 
@@ -397,16 +565,15 @@ consistency even though the shader does not evaluate them.
 
 | File | Purpose |
 |------|---------|
-| `GaussianSplatRenderer.h/.cpp` | Backend interface; per-view output lifecycle; `BeginFrame()`; `RenderCompositeStage()`; `ReadMergedDepthToUint16Cpu()` |
+| `GaussianSplatRenderer.h/.cpp` | Backend interface; per-view output lifecycle; `RenderCompositeStage()`; `ReadMergedDepthToUint16Cpu()` |
 | `GaussianSplatDataPacking.h/.cpp` | CPU→GPU data packing (std140/std430); `GaussianGpuBufferSizes`; `PackGaussianViewParams`; `PackGaussianSplatAttrsDirect` |
 | `ComputeGPU.h` | `ComputeProgramId` enum; `GaussianSplatGpuContext` abstract base; `GpuComputeFrame` / `GpuComputePass` RAII helpers; `kGsShaderNames[]` |
-| `ComputeGPUVulkan.h/.cpp` | Vulkan `GaussianSplatGpuContext`: pipeline management, SSBO/UBO binding, command buffer lifecycle, fence-based geometry sync |
-| `GaussianSplatVulkanInteropContext.h/.cpp` | Headless Vulkan instance + device; allocates exportable `VkImage` memory, imports into GL via `GL_EXT_memory_object` |
+| `ComputeGPUVulkan.h/.cpp` | Vulkan `GaussianSplatGpuContext`: pipeline management, SSBO/UBO binding, command buffer lifecycle, fence-based geometry sync, and direct-VkImage binding. |
+| `GaussianSplatVulkanContext.h/.cpp` | Headless Vulkan instance + device (replaces `GaussianSplatVulkanInteropContext`).  Allocates plain VkImage+VkDeviceMemory for Filament sharing; no GL export/import. |
 | `GaussianSplatVulkanBackend.h/.cpp` | Vulkan `GaussianSplatRenderer::Backend` for Linux/Windows |
 | `ComputeGPUMetal.mm` | Metal `GaussianSplatGpuContext`: buffer management, pipeline dispatch, barriers, texture ops |
 | `GaussianSplatMetalBackend.mm` | Metal `GaussianSplatRenderer::Backend`; acquires Filament `MTLDevice`/queue; creates and imports `MTLTexture` targets |
 | `GaussianSplatPassRunner.h/.cpp` | Backend-agnostic geometry + composite pass sequence (shared by Vulkan and Metal); dispatch group sizes computed inline |
-| `GaussianSplatOpenGLContext.h/.cpp` | GLFW-owned GL 4.6 shared-context creation (GLX on Linux, WGL on Windows) |
 | `shaders/` | Compute shader sources (`.comp`) |
 
 ### Filament integration (`cpp/open3d/visualization/rendering/filament/`)
@@ -417,10 +584,10 @@ consistency even though the shader does not evaluate them.
 | `FilamentResourceManager.h/.cpp` | `CreateImportedTexture()` / `CreateImportedMTLTexture()` for zero-copy import |
 | `FilamentView.h/.cpp` | `EnableViewCaching()` invalidation fix; `GetRenderTargetHandle()` for offscreen readback |
 | `FilamentScene.h/.cpp` | `per_object_gs_attrs_` / `merged_gs_attrs_`; `RebuildMergedGaussianData()`; `HasNonGaussianVisibleGeometry()` |
-| `FilamentRenderToBuffer.h/.cpp` | GS pipeline mirror; parallel `readPixels`; `BlendPremultipliedSplatOverRgb8` CPU blend |
-| `FilamentRenderer.h/.cpp` | Frame schedule and GS output forwarding; Apple `SetOnAppleGaussianCompositeComplete` |
-| `FilamentEngine.cpp` | Pre-Filament shared context setup |
-| `Window.cpp` | Registers composite-complete callback → `PostRedraw()` (Metal first-frame fix) |
+| `FilamentRenderToBuffer.h/.cpp` | Offscreen GS pipeline. Vulkan downloads the final shared RGBA16F image directly; Metal retains readback plus CPU overlay blend. |
+| `FilamentRenderer.h/.cpp` | Frame schedule and GS output forwarding; `SetOnGaussianCompositeComplete` |
+| `FilamentEngine.cpp` | Pre-Filament Vulkan context setup (init + shutdown, shared VkDevice lifecycle) |
+| `Window.cpp` | Registers composite-complete callback -> `PostRedraw()` (first-frame fix) |
 
 ### Shader files (`shaders/`)
 
@@ -437,5 +604,20 @@ consistency even though the shader does not evaluate them.
 
 | File | Purpose |
 |------|---------|
-| `cpp/tests/visualization/rendering/GaussianSplatRender.cpp` | `RenderToImage` golden PNG test (36×20, `AllClose atol=5`); `OPEN3D_TEST_GENERATE_REFERENCE=1` regenerates reference |
-| `examples/cpp/GaussianSplat.cpp` | Interactive viewer with red sphere for depth compositing testing |
+| `cpp/tests/visualization/rendering/GaussianSplatRender.cpp` | Focused 8×8 `RenderToImage` and `RenderToDepthImage` goldens for two splats and a mixed parameterized-blue-mesh/splat occlusion scene. Every pixel is compared exactly; a mismatch prints both grids as paste-ready initializer rows. Byte-identical on Linux/NVIDIA and Linux/Intel, so the goldens are vendor-independent and need no tolerance. |
+| `examples/cpp/GaussianSplat.cpp` | Interactive viewer with a red cube for depth-compositing validation. |
+
+To check frame rate:
+
+* Mesa (Intel / AMD) GPU on Linux:
+
+  ```sh
+  export VK_INSTANCE_LAYERS=VK_LAYER_MESA_overlay VK_LAYER_MESA_OVERLAY_CONFIG="fps,position=top-left"
+  ```
+
+* Windows: XBox Game Bar (hotkey: Win + G) -> Performance widget
+* macOS:
+
+  ```sh
+  export MTL_HUD_ENABLED=1
+  ```

@@ -1,7 +1,7 @@
 // ----------------------------------------------------------------------------
 // -                        Open3D: www.open3d.org                            -
 // ----------------------------------------------------------------------------
-// Copyright (c) 2018-2024 www.open3d.org
+// Copyright (c) 2018-2026 www.open3d.org
 // SPDX-License-Identifier: MIT
 // ----------------------------------------------------------------------------
 
@@ -475,17 +475,24 @@ struct O3DVisualizer::Impl {
         settings.view_panel->AddChild(GiveOwnership(h));
         settings.view_panel->AddFixed(half_em);
 
-        auto *reset = new SmallButton("Reset Camera");
+        auto *reset = new SmallButton("Reset");
         reset->SetOnClicked([this]() { this->ResetCameraToDefault(); });
 
-        auto *copy_view = new SmallButton("Copy View");
+        auto *copy_view = new SmallButton("Copy");
         copy_view->SetOnClicked([this]() { this->CopyViewToClipboard(); });
+
+        auto *paste_view = new SmallButton("Paste");
+        paste_view->SetOnClicked([this]() { this->PasteViewFromClipboard(); });
 
         h = new Horiz(v_spacing);
         h->AddStretch();
+        h->AddChild(std::make_shared<Label>("View:"));
+        h->AddFixed(v_spacing);
         h->AddChild(GiveOwnership(reset));
         h->AddFixed(v_spacing);
         h->AddChild(GiveOwnership(copy_view));
+        h->AddFixed(v_spacing);
+        h->AddChild(GiveOwnership(paste_view));
         h->AddStretch();
         settings.view_panel->AddChild(GiveOwnership(h));
 
@@ -1418,6 +1425,10 @@ Ctrl-alt-click to polygon select)";
         scene_->ForceRedraw();
     }
 
+    std::shared_ptr<MenuBase> GetMenubar() {
+        return Application::GetInstance().GetMenubar();
+    }
+
     void ShowSettings(bool show, bool cancel_auto_show = true) {
         if (cancel_auto_show) {
             can_auto_show_settings_ = false;
@@ -2159,6 +2170,57 @@ Ctrl-alt-click to polygon select)";
         utility::LogInfo("View parameters copied to clipboard.");
     }
 
+    /// Pastes camera parameters from the clipboard if they are valid.
+    void PasteViewFromClipboard() {
+        std::string clipboard = window_->GetClipboardText();
+        if (clipboard.empty()) {
+            utility::LogWarning("Clipboard is empty or could not be accessed.");
+            return;
+        }
+
+        try {
+            Json::Value root = utility::StringToJson(clipboard);
+            if (!root.isObject()) {
+                utility::LogWarning(
+                        "Invalid clipboard data for view parameters.");
+                return;
+            }
+
+            Eigen::Vector3d lookat, eye, up;
+            if (!utility::IJsonConvertible::EigenVector3dFromJsonArray(
+                        lookat, root["lookat"]) ||
+                !utility::IJsonConvertible::EigenVector3dFromJsonArray(
+                        eye, root["eye"]) ||
+                !utility::IJsonConvertible::EigenVector3dFromJsonArray(
+                        up, root["up"])) {
+                utility::LogWarning(
+                        "Viewport JSON is missing lookat, eye, or up vectors.");
+                return;
+            }
+
+            double fov = root.get("field_of_view", 60.0).asDouble();
+            double near_plane = root.get("near_plane", 0.1).asDouble();
+            double far_plane = root.get("far_plane", 1000.0).asDouble();
+
+            auto *camera = scene_->GetScene()->GetCamera();
+            auto fov_type = camera->GetFieldOfViewType();
+            auto frame = scene_->GetFrame();
+            double aspect =
+                    (frame.height > 0)
+                            ? (double(frame.width) / double(frame.height))
+                            : 1.0;
+
+            camera->SetProjection(fov, aspect, near_plane, far_plane, fov_type);
+            scene_->LookAt(lookat.cast<float>(), eye.cast<float>(),
+                           up.cast<float>());
+            scene_->ForceRedraw();
+            utility::LogInfo("View parameters pasted from clipboard.");
+        } catch (const std::exception &e) {
+            utility::LogWarning("Failed to parse clipboard view parameters: {}",
+                                e.what());
+        }
+    }
+
     void ExportCurrentImage(const std::string &path) {
         scene_->EnableSceneCaching(false);
         scene_->GetScene()->GetScene()->RenderToImage(
@@ -2449,9 +2511,19 @@ void O3DVisualizer::StopRPCInterface() {
 
 void O3DVisualizer::AddAction(const std::string &name,
                               std::function<void(O3DVisualizer &)> callback) {
+    // Defer callback via PostToMainThread to run after the current
+    // draw/event phase unwinds. This avoids invoking Python callbacks
+    // during ImGui rendering inside WaitEventsTimeout() when the GIL
+    // is released by PythonUnlocker.
+    auto action = std::make_shared<std::function<void(O3DVisualizer &)>>(
+            std::move(callback));
+
     // Add button to the "Custom Actions" segment in the UI
     SmallButton *button = new SmallButton(name.c_str());
-    button->SetOnClicked([this, callback]() { callback(*this); });
+    button->SetOnClicked([this, action]() {
+        Application::GetInstance().PostToMainThread(
+                this, [this, action]() { (*action)(*this); });
+    });
     impl_->settings.actions->AddChild(GiveOwnership(button));
 
     SetNeedsLayout();
@@ -2469,8 +2541,11 @@ void O3DVisualizer::AddAction(const std::string &name,
     }
     int id = MENU_ACTIONS_BASE + int(impl_->settings.menuid2action.size());
     impl_->settings.actions_menu->AddItem(name.c_str(), id);
-    impl_->settings.menuid2action[id] = callback;
-    SetOnMenuItemActivated(id, [this, callback]() { callback(*this); });
+    impl_->settings.menuid2action[id] = *action;
+    SetOnMenuItemActivated(id, [this, action]() {
+        Application::GetInstance().PostToMainThread(
+                this, [this, action]() { (*action)(*this); });
+    });
 }
 
 void O3DVisualizer::SetBackground(
@@ -2547,6 +2622,10 @@ MaterialRecord O3DVisualizer::GetGeometryMaterial(
 void O3DVisualizer::ModifyGeometryMaterial(
         const std::string &name, const rendering::MaterialRecord *material) {
     impl_->ModifyGeometryMaterial(name, material);
+}
+
+std::shared_ptr<MenuBase> O3DVisualizer::GetMenubar() {
+    return impl_->GetMenubar();
 }
 
 void O3DVisualizer::ShowSettings(bool show) { impl_->ShowSettings(show); }
@@ -2688,6 +2767,10 @@ void O3DVisualizer::ExportCurrentImage(const std::string &path) {
 }
 
 void O3DVisualizer::CopyViewToClipboard() { impl_->CopyViewToClipboard(); }
+
+void O3DVisualizer::PasteViewFromClipboard() {
+    impl_->PasteViewFromClipboard();
+}
 
 void O3DVisualizer::Layout(const gui::LayoutContext &context) {
     auto em = context.theme.font_size;

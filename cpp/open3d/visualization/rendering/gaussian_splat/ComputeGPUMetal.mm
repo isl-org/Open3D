@@ -1,7 +1,7 @@
 // ----------------------------------------------------------------------------
 // -                        Open3D: www.open3d.org                            -
 // ----------------------------------------------------------------------------
-// Copyright (c) 2018-2024 www.open3d.org
+// Copyright (c) 2018-2026 www.open3d.org
 // SPDX-License-Identifier: MIT
 // ----------------------------------------------------------------------------
 //
@@ -68,6 +68,10 @@ public:
         if (geom_cb_) {
             [geom_cb_ waitUntilCompleted];
             geom_cb_ = nil;
+        }
+        if (last_submitted_geom_cb_) {
+            [last_submitted_geom_cb_ waitUntilCompleted];
+            last_submitted_geom_cb_ = nil;
         }
         if (last_submitted_comp_cb_) {
             [last_submitted_comp_cb_ waitUntilCompleted];
@@ -414,7 +418,7 @@ public:
         if (tex == 0 || width == 0 || height == 0) return false;
         id<MTLTexture> src =
                 (__bridge id<MTLTexture>)reinterpret_cast<void*>(tex);
-        return DownloadTextureImpl(src, width, height, sizeof(float), &out,
+        return DownloadTextureImpl(src, width, height, sizeof(float), 1, &out,
                                    nullptr);
     }
 
@@ -425,8 +429,19 @@ public:
         if (tex == 0 || width == 0 || height == 0) return false;
         id<MTLTexture> src =
                 (__bridge id<MTLTexture>)reinterpret_cast<void*>(tex);
-        return DownloadTextureImpl(src, width, height, sizeof(std::uint16_t),
+        return DownloadTextureImpl(src, width, height, sizeof(std::uint16_t), 1,
                                    nullptr, &out);
+    }
+
+    bool DownloadTextureRGBA16F(std::uintptr_t tex,
+                                std::uint32_t width,
+                                std::uint32_t height,
+                                std::vector<std::uint16_t>& out) override {
+        if (tex == 0 || width == 0 || height == 0) return false;
+        id<MTLTexture> src =
+                (__bridge id<MTLTexture>)reinterpret_cast<void*>(tex);
+        return DownloadTextureImpl(src, width, height,
+                                   4 * sizeof(std::uint16_t), 4, nullptr, &out);
     }
 
     void BindImage(std::uint32_t binding,
@@ -452,8 +467,6 @@ public:
         SetSamplerBinding(unit, sampler_);
     }
 
-    void FinishGpuWork() override {}  // EndCompositePass() already waits.
-
     bool WasLastSubmitSuccessful() const override {
         return last_submit_succeeded_;
     }
@@ -475,9 +488,21 @@ public:
             // Commit without waiting: the geometry CB and the subsequent
             // Filament frame CB execute in submission order on the same queue,
             // so Filament's mesh rendering will not begin until geometry
-            // is complete on the GPU.
+            // is complete on the GPU. GPU-side hazard tracking is sufficient
+            // for buffer read/write ordering across command buffers, but CPU
+            // reads of shared-storage buffers (e.g. DownloadBuffer for GPU
+            // error counters) still need an explicit wait; keep a strong ref
+            // so WaitForGeometryPass() can wait for it on demand.
             [geom_cb_ commit];
+            last_submitted_geom_cb_ = geom_cb_;
             geom_cb_ = nil;
+        }
+    }
+
+    void WaitForGeometryPass() override {
+        if (last_submitted_geom_cb_) {
+            [last_submitted_geom_cb_ waitUntilCompleted];
+            last_submitted_geom_cb_ = nil;
         }
     }
 
@@ -501,8 +526,7 @@ public:
             id<MTLCommandBuffer> cb = comp_cb_;
             comp_cb_ = nil;
             [cb commit];
-            // Block the CPU until the GPU composite finishes — matches the
-            // OpenGL path which calls glFinish() before EndCompositePass().
+            // Readback and presentation consume the completed composite.
             [cb waitUntilCompleted];
             const bool success = [cb status] != MTLCommandBufferStatusError;
             last_submit_succeeded_ = success;
@@ -539,11 +563,13 @@ private:
                              std::uint32_t width,
                              std::uint32_t height,
                              std::size_t bytes_per_pixel,
+                             std::size_t elements_per_pixel,
                              std::vector<float>* f32_out,
                              std::vector<std::uint16_t>* u16_out) {
         if (!src || !queue_) return false;
-        const NSUInteger row_bytes =
+        const NSUInteger payload_row_bytes =
                 static_cast<NSUInteger>(width) * bytes_per_pixel;
+        const NSUInteger row_bytes = (payload_row_bytes + 255u) & ~255u;
         const NSUInteger total_bytes = row_bytes * height;
         // Allocate a shared (CPU-visible) staging buffer.
         id<MTLBuffer> staging =
@@ -566,15 +592,26 @@ private:
         [blit endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
+        if ([cb status] == MTLCommandBufferStatusError) return false;
 
         const void* ptr = [staging contents];
         if (!ptr) return false;
         if (f32_out) {
-            f32_out->resize(static_cast<std::size_t>(width) * height);
-            std::memcpy(f32_out->data(), ptr, total_bytes);
+            f32_out->resize(static_cast<std::size_t>(width) * height *
+                            elements_per_pixel);
+            for (std::uint32_t row = 0; row < height; ++row) {
+                std::memcpy(f32_out->data() + row * width * elements_per_pixel,
+                            static_cast<const uint8_t*>(ptr) + row * row_bytes,
+                            payload_row_bytes);
+            }
         } else if (u16_out) {
-            u16_out->resize(static_cast<std::size_t>(width) * height);
-            std::memcpy(u16_out->data(), ptr, total_bytes);
+            u16_out->resize(static_cast<std::size_t>(width) * height *
+                            elements_per_pixel);
+            for (std::uint32_t row = 0; row < height; ++row) {
+                std::memcpy(u16_out->data() + row * width * elements_per_pixel,
+                            static_cast<const uint8_t*>(ptr) + row * row_bytes,
+                            payload_row_bytes);
+            }
         }
         return true;
     }
@@ -714,6 +751,10 @@ private:
 
     id<MTLCommandBuffer> geom_cb_ = nil;
     id<MTLCommandBuffer> comp_cb_ = nil;
+    // Tracks the most recently committed geometry CB so WaitForGeometryPass()
+    // can wait for GPU-error-counter readback correctness (see
+    // EndGeometryPass).
+    id<MTLCommandBuffer> last_submitted_geom_cb_ = nil;
     // Tracks the most recently committed composite CB so the destructor can
     // wait for its completion handler to finish before freeing C++ state.
     id<MTLCommandBuffer> last_submitted_comp_cb_ = nil;

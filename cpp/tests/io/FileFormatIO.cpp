@@ -1,7 +1,7 @@
 // ----------------------------------------------------------------------------
 // -                        Open3D: www.open3d.org                            -
 // ----------------------------------------------------------------------------
-// Copyright (c) 2018-2024 www.open3d.org
+// Copyright (c) 2018-2026 www.open3d.org
 // SPDX-License-Identifier: MIT
 // ----------------------------------------------------------------------------
 
@@ -117,6 +117,19 @@ TEST(FileFormatIO, ReadFileGeometryTypePLYRequiresFullGaussianSplatCore) {
 TEST(FileFormatIO, ReadFileGeometryTypeSPLAT) {
     const std::string path =
             utility::filesystem::GetTempDirectoryPath() + "/file_type.splat";
+    std::ofstream output(path, std::ios::binary);
+    ASSERT_TRUE(output.is_open());
+    output.write("", 0);
+    output.close();
+
+    const auto geometry = io::ReadFileGeometryType(path);
+    EXPECT_TRUE(HasGeometry(geometry, io::CONTAINS_POINTS));
+    EXPECT_TRUE(HasGeometry(geometry, io::CONTAINS_GAUSSIAN_SPLATS));
+}
+
+TEST(FileFormatIO, ReadFileGeometryTypeSPZ) {
+    const std::string path =
+            utility::filesystem::GetTempDirectoryPath() + "/file_type.spz";
     std::ofstream output(path, std::ios::binary);
     ASSERT_TRUE(output.is_open());
     output.write("", 0);

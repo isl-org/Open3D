@@ -1,7 +1,7 @@
 // ----------------------------------------------------------------------------
 // -                        Open3D: www.open3d.org                            -
 // ----------------------------------------------------------------------------
-// Copyright (c) 2018-2024 www.open3d.org
+// Copyright (c) 2018-2026 www.open3d.org
 // SPDX-License-Identifier: MIT
 // ----------------------------------------------------------------------------
 
@@ -111,11 +111,8 @@ void GLFWWindowSystem::Initialize() {
     glfwInitHint(GLFW_COCOA_CHDIR_RESOURCES, GLFW_FALSE);
 #endif
 #if defined(__linux__)
-    // Filament (April 2026) selects PlatformGLX exclusively on Linux
-    // (compile-time decision in PlatformFactory.cpp). Force GLFW to X11 so the
-    // native window handle is an X11 Window (XID), matching what PlatformGLX
-    // expects. On Wayland compositors, XWayland transparently provides X11
-    // compatibility.
+    // Filament v1.54.0's VulkanPlatformLinux creates Xlib/XCB surfaces;
+    // force GLFW to X11 so the native window handle matches.
     glfwInitHint(GLFW_PLATFORM, GLFW_PLATFORM_X11);
     if (!glfwInit()) {
         utility::LogWarning(
@@ -172,6 +169,10 @@ GLFWWindowSystem::OSWindow GLFWWindowSystem::CreateOSWindow(Window* o3d_window,
 
     auto* glfw_window = glfwCreateWindow(width, height, title, NULL, NULL);
 
+#if defined(_WIN32)
+    SetNativeWindowIcon(glfw_window);
+#endif
+
     glfwSetWindowUserPointer(glfw_window, o3d_window);
     glfwSetWindowSizeCallback(glfw_window, ResizeCallback);
     glfwSetWindowPosCallback(glfw_window, WindowMovedCallback);
@@ -190,7 +191,6 @@ GLFWWindowSystem::OSWindow GLFWWindowSystem::CreateOSWindow(Window* o3d_window,
 void GLFWWindowSystem::DestroyWindow(OSWindow w) {
     glfwDestroyWindow((GLFWwindow*)w);
 }
-
 void GLFWWindowSystem::PostRedrawEvent(OSWindow w) {
 #if __APPLE__
     // Layer-backed Metal views do not trigger GLFW's refresh callback when
@@ -579,6 +579,11 @@ MenuBase* GLFWWindowSystem::CreateOSMenu() {
 
 void GLFWWindowSystem::SetClipboardText(OSWindow w, const char* text) {
     glfwSetClipboardString(static_cast<GLFWwindow*>(w), text);
+}
+
+std::string GLFWWindowSystem::GetClipboardText(OSWindow w) {
+    const char* str = glfwGetClipboardString(static_cast<GLFWwindow*>(w));
+    return str ? std::string(str) : "";
 }
 
 }  // namespace gui
