@@ -265,7 +265,8 @@ Returns:
                  "eps"_a, "min_points"_a, "print_progress"_a = false)
             .def("segment_plane", &PointCloud::SegmentPlane,
                  "Segments a plane in the point cloud using the RANSAC "
-                 "algorithm.",
+                 "algorithm. For a fixed random seed, the result does not "
+                 "depend on the number of threads.",
                  "distance_threshold"_a, "ransac_n"_a, "num_iterations"_a,
                  "probability"_a = 0.99999999)
             .def("detect_planar_patches", &PointCloud::DetectPlanarPatches,

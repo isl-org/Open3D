@@ -458,6 +458,8 @@ public:
     /// \brief Segment PointCloud plane using the RANSAC algorithm.
     /// This is a wrapper for a CPU implementation and a copy of the point cloud
     /// data and resulting plane model and inlier indiecs will be made.
+    /// For a fixed random seed (utility::random::Seed), the result does not
+    /// depend on the number of threads.
     ///
     /// \param distance_threshold Max distance a point can be from the plane
     /// model, and still be considered an inlier.
