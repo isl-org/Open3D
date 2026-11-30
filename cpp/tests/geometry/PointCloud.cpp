@@ -7,7 +7,13 @@
 
 #include "open3d/geometry/PointCloud.h"
 
+#include <tbb/global_control.h>
+
 #include <algorithm>
+#include <cmath>
+#include <limits>
+#include <mutex>
+#include <random>
 
 #include "open3d/camera/PinholeCameraIntrinsic.h"
 #include "open3d/data/Dataset.h"
@@ -1435,6 +1441,206 @@ TEST(PointCloud, SegmentPlaneDeterministic) {
     }
 }
 
+TEST(PointCloud, SegmentPlaneDeterministicWithEarlyTermination) {
+    geometry::PointCloud pcd;
+    data::PCDPointCloud pointcloud_pcd;
+    io::ReadPointCloud(pointcloud_pcd.GetPath(), pcd);
+
+    // Default probability, so adaptive early termination is active. The result
+    // must not depend on the number of threads or on scheduling.
+    Eigen::Vector4d ref_plane;
+    std::vector<size_t> ref_inliers;
+    {
+        tbb::global_control single_thread(
+                tbb::global_control::max_allowed_parallelism, 1);
+        utility::random::Seed(0);
+        std::tie(ref_plane, ref_inliers) = pcd.SegmentPlane(0.01, 3, 1000);
+    }
+    EXPECT_FALSE(ref_inliers.empty());
+
+    for (int num_threads : {2, 4, 8, 16}) {
+        tbb::global_control limit(tbb::global_control::max_allowed_parallelism,
+                                  num_threads);
+        for (int i = 0; i < 5; ++i) {
+            utility::random::Seed(0);
+            Eigen::Vector4d plane;
+            std::vector<size_t> inliers;
+            std::tie(plane, inliers) = pcd.SegmentPlane(0.01, 3, 1000);
+            EXPECT_TRUE(plane == ref_plane)
+                    << "threads=" << num_threads << " run=" << i;
+            EXPECT_TRUE(inliers == ref_inliers)
+                    << "threads=" << num_threads << " run=" << i
+                    << " inliers=" << inliers.size() << " (expected "
+                    << ref_inliers.size() << ")";
+        }
+    }
+}
+
+TEST(PointCloud, SegmentPlaneTieOnInlierCount) {
+    // Two parallel planes with the same number of points: plane A (z = 0) has
+    // small noise and plane B (z = 5) is exact. Candidates from either plane
+    // reach the same inlier count, so B must win on RMSE. B's points start at
+    // index 1024, so they are exactly the points left to scan at a chunk
+    // boundary. A candidate that can at most tie the best inlier count must
+    // still be scored to the end.
+    const int rows = 15;
+    const int cols = 20;
+    const size_t num_outliers = 1024 - rows * cols;
+    geometry::PointCloud pcd;
+    for (int i = 0; i < rows; ++i) {
+        for (int j = 0; j < cols; ++j) {
+            const double noise = 0.0005 * ((i * 7 + j * 13) % 5 - 2);
+            pcd.points_.emplace_back(i / 14.0, j / 19.0, noise);
+        }
+    }
+    for (size_t k = 1; k <= num_outliers; ++k) {
+        pcd.points_.emplace_back(
+                std::fmod(k * 0.618033988749895, 1.0),
+                std::fmod(k * 0.414213562373095, 1.0),
+                1.5 + 2.0 * std::fmod(k * 0.732050807568877, 1.0));
+    }
+    std::vector<size_t> expected_inliers;
+    for (int i = 0; i < rows; ++i) {
+        for (int j = 0; j < cols; ++j) {
+            expected_inliers.push_back(pcd.points_.size());
+            pcd.points_.emplace_back(i / 14.0, j / 19.0, 5.0);
+        }
+    }
+
+    for (int seed = 0; seed < 10; ++seed) {
+        utility::random::Seed(seed);
+        Eigen::Vector4d plane;
+        std::vector<size_t> inliers;
+        std::tie(plane, inliers) = pcd.SegmentPlane(0.05, 3, 1000);
+        EXPECT_TRUE(inliers == expected_inliers)
+                << "seed=" << seed << " inliers=" << inliers.size()
+                << " first=" << (inliers.empty() ? 0 : inliers.front());
+    }
+}
+
+TEST(PointCloud, SegmentPlaneMatchesSequentialReference) {
+    // About one in seven samples is degenerate (two copies of the same point),
+    // and early termination is active. The result must match a plain
+    // sequential RANSAC loop over the same samples: degenerate samples are
+    // skipped without being counted, every other sample is counted, and the
+    // loop stops once iteration_count > break_iteration.
+    // 4,200 points, so the early-rejection bound (checked every 1024 points)
+    // is reached and many candidates are rejected.
+    geometry::PointCloud pcd;
+    for (int i = 0; i < 40; ++i) {
+        for (int j = 0; j < 40; ++j) {
+            const double noise = 0.001 * ((i * 7 + j * 13) % 9 - 4);
+            pcd.points_.emplace_back(i / 39.0, j / 39.0, noise);
+        }
+    }
+    for (size_t k = 1; k <= 1600; ++k) {
+        pcd.points_.emplace_back(std::fmod(k * 0.618033988749895, 1.0),
+                                 std::fmod(k * 0.414213562373095, 1.0),
+                                 0.5 + std::fmod(k * 0.732050807568877, 1.0));
+    }
+    for (int k = 0; k < 1000; ++k) {
+        pcd.points_.emplace_back(0.5, 0.5, 2.0);
+    }
+    const std::vector<Eigen::Vector3d> &points = pcd.points_;
+    const double distance_threshold = 0.005;
+    const int ransac_n = 3;
+    const int num_iterations = 1000;
+    auto distance = [](const Eigen::Vector4d &plane, const Eigen::Vector3d &p) {
+        return std::abs(plane.dot(Eigen::Vector4d(p(0), p(1), p(2), 1)));
+    };
+
+    // probability = 0.5 stops after a few samples, so an off-by-one in the
+    // stopping rule changes the result for some seeds.
+    for (const double probability : {0.5, 0.99999999}) {
+        for (int seed = 0; seed < 100; ++seed) {
+            // Draw the same samples as SegmentPlane does.
+            utility::random::Seed(seed);
+            std::vector<std::vector<size_t>> samples;
+            {
+                std::uniform_int_distribution<size_t> dist(0,
+                                                           points.size() - 1);
+                std::scoped_lock lock(utility::random::GetMutex());
+                for (int i = 0; i < num_iterations; ++i) {
+                    std::vector<size_t> sample;
+                    while (sample.size() < size_t(ransac_n)) {
+                        const size_t idx = dist(utility::random::GetEngine());
+                        if (std::find(sample.begin(), sample.end(), idx) ==
+                            sample.end()) {
+                            sample.push_back(idx);
+                        }
+                    }
+                    samples.push_back(sample);
+                }
+            }
+
+            // Sequential reference without early rejection.
+            double best_fitness = 0;
+            double best_rmse = 0;
+            Eigen::Vector4d best_plane = Eigen::Vector4d::Zero();
+            size_t break_iteration = std::numeric_limits<size_t>::max();
+            size_t iteration_count = 0;
+            for (const std::vector<size_t> &sample : samples) {
+                if (iteration_count > break_iteration) {
+                    break;
+                }
+                const Eigen::Vector4d plane =
+                        geometry::TriangleMesh::ComputeTrianglePlane(
+                                points[sample[0]], points[sample[1]],
+                                points[sample[2]]);
+                if (plane.isZero(0)) {
+                    continue;
+                }
+                double error = 0;
+                size_t count = 0;
+                for (const Eigen::Vector3d &p : points) {
+                    const double d = distance(plane, p);
+                    if (d < distance_threshold) {
+                        error += d * d;
+                        ++count;
+                    }
+                }
+                const double fitness =
+                        count == 0 ? 0 : double(count) / double(points.size());
+                const double rmse = count == 0 ? 0 : std::sqrt(error / count);
+                if (fitness > best_fitness ||
+                    (fitness == best_fitness && rmse < best_rmse)) {
+                    best_fitness = fitness;
+                    best_rmse = rmse;
+                    best_plane = plane;
+                    break_iteration =
+                            fitness < 1.0
+                                    ? size_t(std::min(
+                                              std::log(1 - probability) /
+                                                      std::log(
+                                                              1 -
+                                                              std::pow(
+                                                                      fitness,
+                                                                      ransac_n)),
+                                              double(num_iterations)))
+                                    : 0;
+                }
+                ++iteration_count;
+            }
+            std::vector<size_t> expected_inliers;
+            for (size_t idx = 0; idx < points.size(); ++idx) {
+                if (distance(best_plane, points[idx]) < distance_threshold) {
+                    expected_inliers.push_back(idx);
+                }
+            }
+
+            utility::random::Seed(seed);
+            Eigen::Vector4d plane;
+            std::vector<size_t> inliers;
+            std::tie(plane, inliers) = pcd.SegmentPlane(
+                    distance_threshold, ransac_n, num_iterations, probability);
+            EXPECT_TRUE(inliers == expected_inliers)
+                    << "probability=" << probability << " seed=" << seed
+                    << " inliers=" << inliers.size() << " (expected "
+                    << expected_inliers.size() << ")";
+        }
+    }
+}
+
 TEST(PointCloud, DetectPlanarPatches) {
     geometry::PointCloud pcd;
     data::PCDPointCloud pointcloud_pcd;
@@ -1442,7 +1648,7 @@ TEST(PointCloud, DetectPlanarPatches) {
     EXPECT_EQ(pcd.points_.size(), 113662);
 
     static constexpr int nrNeighbors = 75;
-    const geometry::KDTreeSearchParam& search_param =
+    const geometry::KDTreeSearchParam &search_param =
             geometry::KDTreeSearchParamKNN(nrNeighbors);
     pcd.EstimateNormals(search_param);
 
@@ -1462,7 +1668,7 @@ TEST(PointCloud, DetectPlanarPatches) {
 
     double largest_area = 0;
     std::shared_ptr<geometry::OrientedBoundingBox> largest_patch;
-    for (const auto& obox : patches) {
+    for (const auto &obox : patches) {
         const double area = obox->extent_.x() * obox->extent_.y();
         if (area > largest_area) {
             largest_patch = obox;
@@ -1507,7 +1713,7 @@ TEST(PointCloud, CreateFromDepthImage) {
 TEST(PointCloud, CreateFromFloatDepthImageTruncatesDepth) {
     geometry::Image depth;
     depth.Prepare(2, 1, 1, 4);
-    float* depth_data = depth.PointerAs<float>();
+    float *depth_data = depth.PointerAs<float>();
     depth_data[0] = 1.0f;
     depth_data[1] = 2.0f;
 

@@ -5,14 +5,16 @@
 // SPDX-License-Identifier: MIT
 // ----------------------------------------------------------------------------
 
+#include <tbb/blocked_range.h>
 #include <tbb/parallel_for.h>
-#include <tbb/spin_mutex.h>
-#include <tbb/spin_rw_mutex.h>
+#include <tbb/task_arena.h>
 
 #include <Eigen/Dense>
 #include <algorithm>
+#include <cmath>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <numeric>
 #include <unordered_set>
 
@@ -72,40 +74,6 @@ public:
     double inlier_rmse_;
 };
 
-// Calculates the number of inliers given a list of points and a plane model,
-// and the total squared point-to-plane distance.
-// These numbers are then used to evaluate how well the plane model fits the
-// given points.
-RANSACResult EvaluateRANSACBasedOnDistance(
-        const std::vector<Eigen::Vector3d> &points,
-        const Eigen::Vector4d plane_model,
-        std::vector<size_t> &inliers,
-        double distance_threshold) {
-    RANSACResult result;
-
-    double error = 0;
-    for (size_t idx = 0; idx < points.size(); ++idx) {
-        Eigen::Vector4d point(points[idx](0), points[idx](1), points[idx](2),
-                              1);
-        double distance = std::abs(plane_model.dot(point));
-
-        if (distance < distance_threshold) {
-            error += distance * distance;
-            inliers.emplace_back(idx);
-        }
-    }
-
-    size_t inlier_num = inliers.size();
-    if (inlier_num == 0) {
-        result.fitness_ = 0;
-        result.inlier_rmse_ = 0;
-    } else {
-        result.fitness_ = (double)inlier_num / (double)points.size();
-        result.inlier_rmse_ = std::sqrt(error / (double)inlier_num);
-    }
-    return result;
-}
-
 // Find the plane such that the summed squared distance from the
 // plane to all points is minimized.
 //
@@ -154,6 +122,80 @@ Eigen::Vector4d GetPlaneFromPoints(const std::vector<Eigen::Vector3d> &points,
     return Eigen::Vector4d(abc(0), abc(1), abc(2), d);
 }
 
+namespace {
+
+/// Number of evaluated samples after which RANSAC may stop, given the best
+/// fitness so far: log(1 - probability) / log(1 - fitness^ransac_n), capped at
+/// num_iterations. This is the same expression as before, so the stopping
+/// point is unchanged. When fitness^ransac_n is too small to change
+/// 1 - fitness^ransac_n, the ratio is -inf or NaN and casting it to size_t
+/// would be undefined; no early termination is applied in that case.
+std::size_t ComputeBreakIteration(double fitness,
+                                  int ransac_n,
+                                  double probability,
+                                  int num_iterations) {
+    if (fitness >= 1.0) {
+        return 0;
+    }
+    const double iterations =
+            std::min(std::log(1 - probability) /
+                             std::log(1 - std::pow(fitness, ransac_n)),
+                     static_cast<double>(num_iterations));
+    if (!(iterations >= 0)) {
+        return static_cast<std::size_t>(num_iterations);
+    }
+    return static_cast<std::size_t>(iterations);
+}
+
+/// Scores a candidate plane: the fraction of points closer than
+/// distance_threshold (fitness) and the RMSE of their distances. Points are
+/// visited in index order, so the score never depends on scheduling.
+///
+/// Returns false and stops scanning as soon as the candidate provably ends up
+/// with fewer than min_inliers inliers, i.e. even if every remaining point
+/// were an inlier. Such a candidate has a strictly lower fitness than a model
+/// with min_inliers inliers, so it can never replace that model and skipping
+/// the rest of the scan does not change the RANSAC result.
+bool ScorePlaneCandidate(const std::vector<Eigen::Vector3d> &points,
+                         const Eigen::Vector4d &plane_model,
+                         double distance_threshold,
+                         std::size_t min_inliers,
+                         RANSACResult &result,
+                         std::size_t &inlier_num) {
+    // The bound is checked once per chunk to keep the inner loop simple.
+    constexpr std::size_t kChunkSize = 1024;
+    const std::size_t num_points = points.size();
+    double error = 0;
+    std::size_t count = 0;
+    for (std::size_t begin = 0; begin < num_points; begin += kChunkSize) {
+        if (count + (num_points - begin) < min_inliers) {
+            return false;
+        }
+        const std::size_t end = std::min(begin + kChunkSize, num_points);
+        for (std::size_t idx = begin; idx < end; ++idx) {
+            const Eigen::Vector4d point(points[idx](0), points[idx](1),
+                                        points[idx](2), 1);
+            const double distance = std::abs(plane_model.dot(point));
+            if (distance < distance_threshold) {
+                error += distance * distance;
+                ++count;
+            }
+        }
+    }
+
+    inlier_num = count;
+    if (count == 0) {
+        result.fitness_ = 0;
+        result.inlier_rmse_ = 0;
+    } else {
+        result.fitness_ = (double)count / (double)num_points;
+        result.inlier_rmse_ = std::sqrt(error / (double)count);
+    }
+    return true;
+}
+
+}  // namespace
+
 std::tuple<Eigen::Vector4d, std::vector<size_t>> PointCloud::SegmentPlane(
         const double distance_threshold /* = 0.01 */,
         const int ransac_n /* = 3 */,
@@ -180,9 +222,8 @@ std::tuple<Eigen::Vector4d, std::vector<size_t>> PointCloud::SegmentPlane(
     RANSACResult result;
     Eigen::Vector4d best_plane_model = Eigen::Vector4d(0, 0, 0, 0);
 
-    // Pre-generate all random samples before entering the parallel region. This
-    // keeps results reproducible for a given seed (independent of thread
-    // scheduling) and avoids serializing on the global random engine mutex.
+    // Pre-generate all random samples before entering the parallel region, so
+    // the candidate planes depend only on the seed.
     RandomSampler<size_t> sampler(num_points);
     std::vector<std::vector<size_t>> all_sampled_indices;
     all_sampled_indices.reserve(num_iterations);
@@ -190,68 +231,105 @@ std::tuple<Eigen::Vector4d, std::vector<size_t>> PointCloud::SegmentPlane(
         all_sampled_indices.push_back(sampler(ransac_n));
     }
 
-    // Use size_t here to avoid large integer which exceed max of int.
-    // Both are read outside the mutex, so they must be atomic.
-    std::atomic<std::size_t> break_iteration =
-            std::numeric_limits<std::size_t>::max();
-    std::atomic<std::size_t> iteration_count = 0;
+    // Samples are processed in blocks. Within a block, every sample is
+    // evaluated in parallel into its own slot. The slots are then committed
+    // strictly in sample order, applying the same best-model update and
+    // early-termination rule as a sequential RANSAC loop. The result is
+    // therefore identical to a single-threaded run for any thread count and
+    // any block size, so the block size can scale with the thread count.
+    //
+    // Two things only ever move in one direction, and both are used to skip
+    // work that cannot affect the result:
+    // - break_iteration only decreases as the best fitness improves, so a
+    //   block never needs to extend past the stopping point already known
+    //   when it starts.
+    // - The best inlier count only increases, so a candidate that provably
+    //   has fewer inliers than the best model committed before its block
+    //   can never be committed as the new best. Its scan is cut short.
+    // The first block is kept small, so that bound is available early.
+    struct Slot {
+        RANSACResult result;
+        Eigen::Vector4d plane_model;
+        std::size_t inlier_num = 0;
+        bool valid = false;     // false: degenerate sample (zero plane).
+        bool rejected = false;  // true: provably worse than the best model.
+    };
+    const int concurrency = tbb::this_task_arena::max_concurrency();
+    const int block_size = std::max(16, 4 * concurrency);
+    const int first_block_size = std::max(1, concurrency);
+    std::vector<Slot> slots(block_size);
 
-    tbb::spin_rw_mutex mtx;
-    tbb::parallel_for(
-            tbb::blocked_range<int>(0, num_iterations, 1),
-            [&](const tbb::blocked_range<int> &range) {
-                for (int i = range.begin(); i < range.end(); ++i) {
-                    if (iteration_count > break_iteration) {
-                        continue;
-                    }
+    constexpr std::size_t kNoBreak = std::numeric_limits<std::size_t>::max();
+    std::size_t break_iteration = kNoBreak;
+    std::size_t iteration_count = 0;
+    std::size_t best_inlier_num = 0;
+    bool stop = false;
 
-                    // Access the pre-generated sampled indices.
-                    std::vector<std::size_t> inliers = all_sampled_indices[i];
+    for (int begin = 0; begin < num_iterations && !stop;) {
+        if (iteration_count > break_iteration) {
+            break;
+        }
+        std::size_t count = static_cast<std::size_t>(
+                begin == 0 ? first_block_size : block_size);
+        if (break_iteration != kNoBreak) {
+            // At most this many further samples can still be committed.
+            count = std::min(count, break_iteration - iteration_count + 1);
+        }
+        count = std::min(count,
+                         static_cast<std::size_t>(num_iterations - begin));
+        const int end = begin + static_cast<int>(count);
+        const std::size_t min_inliers = best_inlier_num;
 
-                    // Fit model to num_model_parameters randomly selected
-                    // points among the inliers.
-                    Eigen::Vector4d plane_model;
-                    if (ransac_n == 3) {
-                        plane_model = TriangleMesh::ComputeTrianglePlane(
-                                points_[inliers[0]], points_[inliers[1]],
-                                points_[inliers[2]]);
-                    } else {
-                        plane_model = GetPlaneFromPoints(points_, inliers);
-                    }
-
-                    if (plane_model.isZero(0)) {
-                        continue;
-                    }
-
-                    inliers.clear();
-                    auto this_result = EvaluateRANSACBasedOnDistance(
-                            points_, plane_model, inliers, distance_threshold);
-                    {
-                        tbb::spin_rw_mutex::scoped_lock lock(mtx, false);
-                        if (this_result.IsBetterRANSACThan(result)) {
-                            lock.upgrade_to_writer();
-                            // Have to recheck after upgrading lock because
-                            // upgrading requires releasing the lock
-                            if (this_result.IsBetterRANSACThan(result)) {
-                                result = this_result;
-                                best_plane_model = plane_model;
-                                if (result.fitness_ < 1.0) {
-                                    break_iteration = std::min(
-                                            log(1 - probability) /
-                                                    log(1 - pow(result.fitness_,
-                                                                ransac_n)),
-                                            (double)num_iterations);
-                                } else {
-                                    // Set break_iteration to 0 so we break the
-                                    // loop.
-                                    break_iteration = 0;
-                                }
-                            }
+        tbb::parallel_for(
+                tbb::blocked_range<int>(begin, end, 1),
+                [&](const tbb::blocked_range<int> &range) {
+                    for (int i = range.begin(); i < range.end(); ++i) {
+                        Slot &slot = slots[i - begin];
+                        const std::vector<std::size_t> &sample =
+                                all_sampled_indices[i];
+                        // Fit model to num_model_parameters randomly selected
+                        // points among the inliers.
+                        if (ransac_n == 3) {
+                            slot.plane_model =
+                                    TriangleMesh::ComputeTrianglePlane(
+                                            points_[sample[0]],
+                                            points_[sample[1]],
+                                            points_[sample[2]]);
+                        } else {
+                            slot.plane_model =
+                                    GetPlaneFromPoints(points_, sample);
                         }
+                        slot.valid = !slot.plane_model.isZero(0);
+                        if (!slot.valid) {
+                            continue;
+                        }
+                        slot.rejected = !ScorePlaneCandidate(
+                                points_, slot.plane_model, distance_threshold,
+                                min_inliers, slot.result, slot.inlier_num);
                     }
-                    iteration_count++;
-                }
-            });
+                });
+
+        // Commit in sample order, exactly as a sequential loop would.
+        for (int i = begin; i < end; ++i) {
+            if (iteration_count > break_iteration) {
+                stop = true;
+                break;
+            }
+            Slot &slot = slots[i - begin];
+            if (!slot.valid) {
+                continue;
+            }
+            if (!slot.rejected && slot.result.IsBetterRANSACThan(result)) {
+                result = slot.result;
+                best_plane_model = slot.plane_model;
+                best_inlier_num = slot.inlier_num;
+                break_iteration = ComputeBreakIteration(
+                        result.fitness_, ransac_n, probability, num_iterations);
+            }
+            ++iteration_count;
+        }
+        begin = end;
+    }
 
     // Find the final inliers using best_plane_model.
     std::vector<size_t> final_inliers;
@@ -274,7 +352,7 @@ std::tuple<Eigen::Vector4d, std::vector<size_t>> PointCloud::SegmentPlane(
             "RANSAC | Inliers: {:d}, Fitness: {:e}, RMSE: {:e}, Iteration: "
             "{:d}",
             final_inliers.size(), result.fitness_, result.inlier_rmse_,
-            iteration_count.load());
+            iteration_count);
     return std::make_tuple(best_plane_model, final_inliers);
 }
 

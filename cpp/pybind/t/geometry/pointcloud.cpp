@@ -577,7 +577,9 @@ Example:
             "num_iterations"_a = 100, "probability"_a = 0.999,
             R"(Segments a plane in the point cloud using the RANSAC algorithm.
 This is a wrapper for a CPU implementation and a copy of the point cloud data and
-resulting plane model and inlier indiecs will be made.
+resulting plane model and inlier indiecs will be made. For a fixed random
+seed (``open3d.utility.random.seed``), the result does not depend on the
+number of threads.
 
 Args:
     distance_threshold (default 0.01): Max distance a point can be from the plane model, and still be considered an inlier.
