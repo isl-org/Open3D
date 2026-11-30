@@ -7,29 +7,22 @@ include(ExternalProject)
 find_package(Git QUIET REQUIRED)
 
 if(USE_HIP)
-    # stdgpu's pinned commit ships an experimental HIP backend
-    # (STDGPU_BACKEND_HIP). Build it with hipcc/clang: the device headers are
-    # marked LANGUAGE HIP by stdgpu itself, and the host impl/*.cpp reach the
-    # HIP backend headers (rocPRIM, clang-only builtins) so the CXX compiler
-    # must also be clang. stdgpu's bundled cmake/hip/Findthrust.cmake locates
-    # rocThrust and exposes thrust::thrust, so no Findthrust shim is needed (the
-    # broken bundled Findthrust in the older stdgpu 1.3.0 release is fixed at
-    # this pinned commit).
+    # stdgpu's HIP backend (STDGPU_BACKEND_HIP), at a newer commit than the
+    # CUDA build below: it includes stotko/stdgpu#484, without which concurrent
+    # inserts livelock on AMD GPUs (lanes of one wavefront spin on a lock held
+    # by another lane of the same wavefront). Build it with hipcc/clang: the
+    # device headers are marked LANGUAGE HIP by stdgpu itself, and the host
+    # impl/*.cpp reach the HIP backend headers (rocPRIM, clang-only builtins) so
+    # the CXX compiler must also be clang. stdgpu's bundled
+    # cmake/hip/Findthrust.cmake locates rocThrust and exposes thrust::thrust,
+    # so no Findthrust shim is needed.
     ExternalProject_Add(
         ext_stdgpu
         PREFIX stdgpu
-        URL https://github.com/stotko/stdgpu/archive/d7c07d056a654454c3f2d7cf928e6cec6e0ce28e.tar.gz
-        URL_HASH SHA256=85b38dc3807ac24b5afe8d06a674dbff8e66579dfd67cbb33189783b0a84a0aa
+        URL https://github.com/stotko/stdgpu/archive/503c63af2dcdfac4dfeb36c261a5dd37466a5f55.tar.gz
+        URL_HASH SHA256=0a291498768acdd251eb34ccb38cdd2856943fbe7fb224cb4eefa75b0be786cc
         DOWNLOAD_DIR "${OPEN3D_THIRD_PARTY_DOWNLOAD_DIR}/stdgpu"
         UPDATE_COMMAND ""
-        # The pinned commit's HIP backend dir is missing determine_thrust_paths
-        # .cmake (only the CUDA backend ships it), but src/stdgpu/CMakeLists.txt
-        # unconditionally installs it -> the install step fails. Open3D consumes
-        # stdgpu by include-dir + lib (not find_package(stdgpu)), so the file is
-        # never used; copy the CUDA one into the hip dir so install succeeds.
-        PATCH_COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            <SOURCE_DIR>/cmake/cuda/determine_thrust_paths.cmake
-            <SOURCE_DIR>/cmake/hip/determine_thrust_paths.cmake
         CMAKE_ARGS
             -DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>
             -DSTDGPU_BACKEND=STDGPU_BACKEND_HIP
