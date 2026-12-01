@@ -376,5 +376,24 @@ TEST_P(OrientedBoundingBoxPermuteDevices, CreateFromPoints) {
                  std::runtime_error);
 }
 
+TEST(OrientedBoundingBox, NearlyCollinearHullEdge) {
+    const auto points = core::Tensor::Init<double>(
+            {{403.33333445521794, -382.6495666503907, 279.99999326869033},
+             {-446.6666564941406, 446.666665613316, 20.000006320104276},
+             {-413.3333435058594, 413.3333335497688, 219.99999870138714},
+             {-443.3333435058594, 443.33333290866716, 40.0000025479972},
+             {-436.66666651876517, -416.3565979003906, 80.00000088740754}});
+    const auto box = t::geometry::OrientedBoundingBox::CreateFromPoints(
+            points, false, t::geometry::MethodOBBCreate::MINIMAL_JYLANKI);
+
+    // The hull volume exceeds 2.29e7; a box of volume 1.38e8 encloses it.
+    EXPECT_GT(box.Volume(), 2.29e7);
+    EXPECT_LT(box.Volume(), 1.38e8);
+    const auto offsets = (points - box.GetCenter().To(core::Float64))
+                                 .Matmul(box.GetRotation().To(core::Float64));
+    const auto half_extent = box.GetExtent().To(core::Float64) * 0.5;
+    EXPECT_TRUE(offsets.Abs().Le(half_extent + 1e-6).All().Item<bool>());
+}
+
 }  // namespace tests
 }  // namespace open3d
