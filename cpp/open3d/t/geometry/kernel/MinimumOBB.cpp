@@ -457,7 +457,10 @@ OrientedBoundingBox ComputeMinimumOBBJylanki(const core::Tensor& points_,
             const auto& neighbors = adjacency_data[v];
             if (isVertexAntipodalToEdge(v, neighbors, f1a, f1b)) {
                 if (edges[edge_i].first == v || edges[edge_i].second == v) {
-                    return OrientedBoundingBox();
+                    utility::LogWarning(
+                            "An edge endpoint was classified as antipodal. "
+                            "Using the approximate oriented bounding box.");
+                    return ComputeMinimumOBBApprox(points_, robust);
                 }
                 antipodal_points_for_edge[edge_i].push_back(v);
                 for (size_t j = 0; j < neighbors.size(); ++j) {

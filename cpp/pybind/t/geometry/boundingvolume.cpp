@@ -360,6 +360,8 @@ Args:
           the following address:
           https://github.com/juj/MathGeoLib/blob/55053da5e3e55a83043af7324944407b174c3724/src/Geometry/OBB.cpp#L987
           This algorithm is the best choice if accuracy is most important.
+          If a hull edge is classified as antipodal to its own endpoint,
+          the box is computed using ``MINIMAL_APPROX`` instead.
 
 Returns:
     The oriented bounding box.
@@ -368,7 +370,7 @@ Returns:
     ordered with respect to the principal components.
 
     For the ``MINIMAL_JYLANKI`` method the bounding box is oriented to be closest 
-    to the identity rotation matrix.
+    to the identity rotation matrix unless the approximation is used.
 
 Example:
     This example shows a comparison of all algorithms::

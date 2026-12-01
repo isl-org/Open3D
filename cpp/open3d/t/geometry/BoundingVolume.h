@@ -466,6 +466,8 @@ public:
     ///     Bounding Boxes" written by Jukka Jylänki. The original
     ///     implementation can be found at the following address:
     ///     https://github.com/juj/MathGeoLib/blob/55053da5e3e55a83043af7324944407b174c3724/src/Geometry/OBB.cpp#L987
+    ///     If numerical degeneracy makes a hull edge appear antipodal to
+    ///     its own endpoint, this method uses \c MINIMAL_APPROX.
     /// \return OrientedBoundingBox with same data type and device as input
     /// points.
     static OrientedBoundingBox CreateFromPoints(
