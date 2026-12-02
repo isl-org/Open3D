@@ -87,7 +87,7 @@ struct CreateTensorFromVtkDataArrayWorker {
         if (copy || !array->HasStandardMemoryLayout()) {
             result = core::Tensor({length, num_components}, dtype);
             if (array->HasStandardMemoryLayout()) {
-                memcpy(array->GetVoidPointer(0), result.GetDataPtr(),
+                memcpy(result.GetDataPtr(), array->GetVoidPointer(0),
                        dtype.ByteSize() * result.NumElements());
             } else {
                 TTensor* data = result.GetDataPtr<TTensor>();
@@ -548,7 +548,7 @@ OPEN3D_LOCAL TriangleMesh ExtrudeRotationTriangleMesh(const Geometry& geometry,
                                                       bool capping) {
     auto polydata = ExtrudeRotationPolyData(geometry, angle, axis, resolution,
                                             translation, capping);
-    return CreateTriangleMeshFromVtkPolyData(polydata);
+    return CreateTriangleMeshFromVtkPolyData(polydata, /*copy=*/true);
 }
 
 OPEN3D_LOCAL LineSet ExtrudeRotationLineSet(const PointCloud& pointcloud,
@@ -559,7 +559,7 @@ OPEN3D_LOCAL LineSet ExtrudeRotationLineSet(const PointCloud& pointcloud,
                                             bool capping) {
     auto polydata = ExtrudeRotationPolyData(pointcloud, angle, axis, resolution,
                                             translation, capping);
-    return CreateLineSetFromVtkPolyData(polydata);
+    return CreateLineSetFromVtkPolyData(polydata, /*copy=*/true);
 }
 
 static vtkSmartPointer<vtkPolyData> ExtrudeLinearPolyData(
@@ -595,7 +595,7 @@ OPEN3D_LOCAL TriangleMesh ExtrudeLinearTriangleMesh(const Geometry& geometry,
                                                     double scale,
                                                     bool capping) {
     auto polydata = ExtrudeLinearPolyData(geometry, vector, scale, capping);
-    return CreateTriangleMeshFromVtkPolyData(polydata);
+    return CreateTriangleMeshFromVtkPolyData(polydata, /*copy=*/true);
 }
 
 OPEN3D_LOCAL LineSet ExtrudeLinearLineSet(const PointCloud& pointcloud,
@@ -603,7 +603,7 @@ OPEN3D_LOCAL LineSet ExtrudeLinearLineSet(const PointCloud& pointcloud,
                                           double scale,
                                           bool capping) {
     auto polydata = ExtrudeLinearPolyData(pointcloud, vector, scale, capping);
-    return CreateLineSetFromVtkPolyData(polydata);
+    return CreateLineSetFromVtkPolyData(polydata, /*copy=*/true);
 }
 
 OPEN3D_LOCAL TriangleMesh ComputeNormals(const TriangleMesh& mesh,
@@ -627,7 +627,7 @@ OPEN3D_LOCAL TriangleMesh ComputeNormals(const TriangleMesh& mesh,
     normals->Update();
     vtkSmartPointer<vtkPolyData> normals_polydata = normals->GetOutput();
 
-    return CreateTriangleMeshFromVtkPolyData(normals_polydata);
+    return CreateTriangleMeshFromVtkPolyData(normals_polydata, /*copy=*/true);
 }
 
 }  // namespace vtkutils

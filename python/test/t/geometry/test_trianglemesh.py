@@ -665,12 +665,32 @@ def test_boolean_operations():
 
 
 def test_hole_filling():
+    import gc
+
     sphere = o3d.geometry.TriangleMesh.create_sphere(1.0)
     sphere = o3d.t.geometry.TriangleMesh.from_legacy(sphere)
     clipped = sphere.clip_plane([0.8, 0, 0], [1, 0, 0])
     assert not clipped.to_legacy().is_watertight()
     filled = clipped.fill_holes()
     assert filled.to_legacy().is_watertight()
+
+    # Regression test: FillHoles on a watertight mesh must not alias input
+    # buffers (UAF when source mesh is overwritten or garbage-collected).
+    closed = o3d.t.geometry.TriangleMesh.create_sphere(1.0)
+    expected_pos = closed.vertex.positions.clone()
+    orig_v_ptr = closed.vertex.positions.numpy().__array_interface__["data"][0]
+    orig_t_ptr = closed.triangle.indices.numpy().__array_interface__["data"][0]
+    closed_filled = closed.fill_holes()
+    assert (closed_filled.vertex.positions.numpy().__array_interface__["data"]
+            [0] != orig_v_ptr)
+    assert (closed_filled.triangle.indices.numpy().__array_interface__["data"]
+            [0] != orig_t_ptr)
+    del closed
+    gc.collect()
+    assert closed_filled.vertex.positions.allclose(expected_pos)
+    assert int(closed_filled.triangle.indices.max().item()) < len(
+        closed_filled.vertex.positions)
+    assert int(closed_filled.triangle.indices.min().item()) >= 0
 
 
 def test_uvatlas():

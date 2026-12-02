@@ -674,7 +674,7 @@ TriangleMesh TriangleMesh::ClipPlane(const core::Tensor &point,
     cleaner->SetInputConnection(clipper->GetOutputPort());
     cleaner->Update();
     auto clipped_polydata = cleaner->GetOutput();
-    return CreateTriangleMeshFromVtkPolyData(clipped_polydata);
+    return CreateTriangleMeshFromVtkPolyData(clipped_polydata, /*copy=*/true);
 }
 
 LineSet TriangleMesh::SlicePlane(
@@ -712,7 +712,7 @@ LineSet TriangleMesh::SlicePlane(
     cutter->Update();
     auto slices_polydata = cutter->GetOutput();
 
-    return CreateLineSetFromVtkPolyData(slices_polydata);
+    return CreateLineSetFromVtkPolyData(slices_polydata, /*copy=*/true);
 }
 
 TriangleMesh TriangleMesh::SimplifyQuadricDecimation(
@@ -734,7 +734,8 @@ TriangleMesh TriangleMesh::SimplifyQuadricDecimation(
     decimate->Update();
     auto decimated_polydata = decimate->GetOutput();
 
-    return CreateTriangleMeshFromVtkPolyData(decimated_polydata);
+    return CreateTriangleMeshFromVtkPolyData(decimated_polydata,
+                                             /*copy=*/true);
 }
 
 namespace {
@@ -764,7 +765,7 @@ TriangleMesh BooleanOperation(const TriangleMesh &mesh_A,
     boolean_filter->Update();
     auto out_polydata = boolean_filter->GetOutput();
 
-    return CreateTriangleMeshFromVtkPolyData(out_polydata);
+    return CreateTriangleMeshFromVtkPolyData(out_polydata, /*copy=*/true);
 }
 }  // namespace
 
@@ -842,7 +843,7 @@ TriangleMesh TriangleMesh::FillHoles(double hole_size) const {
     fill_holes->SetHoleSize(hole_size);
     fill_holes->Update();
     auto result = fill_holes->GetOutput();
-    return CreateTriangleMeshFromVtkPolyData(result);
+    return CreateTriangleMeshFromVtkPolyData(result, /*copy=*/true);
 }
 
 std::tuple<float, int, int> TriangleMesh::ComputeUVAtlas(

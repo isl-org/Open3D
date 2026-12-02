@@ -1792,5 +1792,30 @@ TEST_P(TriangleMeshPermuteDevices, BackendParityNormalsAndAreasMatchCPU) {
             mesh_cpu.GetTriangleAttr("areas"), 1e-4, 1e-4));
 }
 
+TEST(TriangleMesh, FillHolesDoesNotAliasInputBuffers) {
+    core::Device cpu("CPU:0");
+    t::geometry::TriangleMesh sphere =
+            t::geometry::TriangleMesh::CreateSphere(1.0, 10, core::Float32,
+                                                    core::Int64, cpu);
+    const core::Tensor expected_positions = sphere.GetVertexPositions().Clone();
+    const void* orig_v_ptr = sphere.GetVertexPositions().GetDataPtr();
+    const void* orig_t_ptr = sphere.GetTriangleIndices().GetDataPtr();
+
+    t::geometry::TriangleMesh filled = sphere.FillHoles();
+    EXPECT_NE(filled.GetVertexPositions().GetDataPtr(), orig_v_ptr);
+    EXPECT_NE(filled.GetTriangleIndices().GetDataPtr(), orig_t_ptr);
+
+    // Mutate and clear the source mesh to catch any dangling alias / UAF.
+    sphere.GetVertexPositions().Fill(999.0f);
+    sphere.GetTriangleIndices().Fill(999999);
+    sphere.Clear();
+
+    EXPECT_TRUE(filled.GetVertexPositions().AllClose(expected_positions));
+    const int64_t num_vertices = filled.GetVertexPositions().GetLength();
+    EXPECT_LT(filled.GetTriangleIndices().Max({0, 1}).Item<int64_t>(),
+              num_vertices);
+    EXPECT_GE(filled.GetTriangleIndices().Min({0, 1}).Item<int64_t>(), 0);
+}
+
 }  // namespace tests
 }  // namespace open3d
