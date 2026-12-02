@@ -75,6 +75,21 @@ void pybind_sycl_utils_definitions(py::module& m) {
                "device"_a,
                "Return cached SYCL device properties, or a default-initialized "
                "SYCLDevice if the device is unavailable.");
+
+    m_sycl.def(
+            "synchronize",
+            [](const std::optional<Device>& device) {
+                if (device.has_value()) {
+                    sy::Synchronize(device.value());
+                } else {
+                    sy::Synchronize();
+                }
+            },
+            "Synchronizes SYCL devices. If no device is specified, all SYCL "
+            "devices will be synchronized. No effect if the specified device "
+            "is not a SYCL device. No effect if Open3D is not compiled with "
+            "SYCL support.",
+            "device"_a = py::none());
 }
 
 }  // namespace core

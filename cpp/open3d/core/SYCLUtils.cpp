@@ -198,6 +198,20 @@ void enablePersistentJITCache() {
 #endif
 }
 
+void Synchronize() {
+#ifdef BUILD_SYCL_MODULE
+    SYCLContext::GetInstance().Synchronize();
+#endif
+}
+
+void Synchronize(const Device &device) {
+#ifdef BUILD_SYCL_MODULE
+    SYCLContext::GetInstance().Synchronize(device);
+#else
+    (void)device;
+#endif
+}
+
 }  // namespace sy
 }  // namespace core
 }  // namespace open3d

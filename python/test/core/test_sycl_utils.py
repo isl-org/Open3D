@@ -30,3 +30,10 @@ def test_sycl_device_properties():
         for size in props.sub_group_sizes:
             assert props.supports_subgroup_size(size)
         assert not props.supports_subgroup_size(0)
+
+
+def test_sycl_synchronize():
+    o3d.core.sycl.synchronize()
+    o3d.core.sycl.synchronize(o3d.core.Device("CPU:0"))
+    for device in o3d.core.sycl.get_available_devices():
+        o3d.core.sycl.synchronize(device)

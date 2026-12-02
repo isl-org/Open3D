@@ -102,6 +102,13 @@ public:
     /// SYCLDevice if \p device is not available.
     SYCLDevice GetDeviceProperties(const Device& device);
 
+    /// Wait for all submitted work on all Open3D SYCL devices to complete.
+    void Synchronize();
+
+    /// Wait for all submitted work on \p device to complete. No-op if \p device
+    /// is not an available SYCL device.
+    void Synchronize(const Device& device);
+
     /// Explicitly destroy owned SYCL queues. No-op if GetInstance() was never
     /// called. Safe from Python atexit / normal runtime; avoid relying on C++
     /// static destruction alone under OpenCL CPU.

@@ -66,5 +66,14 @@ TEST(SYCLUtils, SYCLUnifiedSharedMemory) {
     core::MemoryManager::Free(sycl_ptr, sycl_device);
 }
 
+TEST(SYCLUtils, Synchronize) {
+    // No-op on CPU device or when SYCL is unavailable.
+    EXPECT_NO_THROW(core::sy::Synchronize(core::Device("CPU:0")));
+    EXPECT_NO_THROW(core::sy::Synchronize());
+    for (const auto& device : core::sy::GetAvailableSYCLDevices()) {
+        EXPECT_NO_THROW(core::sy::Synchronize(device));
+    }
+}
+
 }  // namespace tests
 }  // namespace open3d

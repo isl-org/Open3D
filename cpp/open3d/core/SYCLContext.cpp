@@ -213,6 +213,19 @@ SYCLDevice SYCLContext::GetDeviceProperties(const Device& device) {
     return it->second.properties;
 }
 
+void SYCLContext::Synchronize() {
+    for (const auto& pair : impl_->devices) {
+        GetQueue(pair.first).wait_and_throw();
+    }
+}
+
+void SYCLContext::Synchronize(const Device& device) {
+    if (!device.IsSYCL() || !IsDeviceAvailable(device)) {
+        return;
+    }
+    GetQueue(device).wait_and_throw();
+}
+
 size_t SYCLContext::GetComputeUnits(const sycl::device& sycl_device) {
     std::lock_guard<std::mutex> lock(g_compute_units_mutex);
     auto it = g_compute_units_cache.find(sycl_device);

@@ -80,6 +80,14 @@ inline size_t GetDeviceCount() { return GetAvailableSYCLDevices().size(); }
 /// affect the entire process and any child processes.
 void enablePersistentJITCache();
 
+/// Synchronizes all available SYCL devices. No effect if Open3D is not
+/// compiled with SYCL support.
+void Synchronize();
+
+/// Synchronizes the specified SYCL \p device. No effect if \p device is not a
+/// SYCL device or if Open3D is not compiled with SYCL support.
+void Synchronize(const Device& device);
+
 #if defined(SYCL_LANGUAGE_VERSION) && defined(BUILD_SYCL_MODULE)
 
 /// Preferred 1D work-group size for elementwise (no-SLM / no-barrier) SYCL

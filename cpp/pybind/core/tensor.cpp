@@ -16,6 +16,7 @@
 #include "open3d/core/Device.h"
 #include "open3d/core/Dispatch.h"
 #include "open3d/core/Dtype.h"
+#include "open3d/core/SYCLUtils.h"
 #include "open3d/core/Scalar.h"
 #include "open3d/core/SizeVector.h"
 #include "open3d/core/TensorKey.h"
@@ -577,6 +578,12 @@ Example:
         std::optional<std::pair<DLDeviceType, int>> dl_device = std::nullopt;
         std::optional<bool> copy = std::nullopt;
         auto out_tensor = maybeCopyTensor(tensor, dl_device, copy);
+        // Synchronize Open3D's SYCL queue before exporting kDLOneAPI memory
+        // to another runtime (e.g. PyTorch XPU) unless stream == -1 (no sync).
+        if (out_tensor.GetDevice().IsSYCL() &&
+            (!stream.has_value() || stream.value() != -1)) {
+            sy::Synchronize(out_tensor.GetDevice());
+        }
         if (versioned) {
             auto capsule_destructor = [](PyObject* data) {
                 DLManagedTensorVersioned* dl_managed_tensor =
