@@ -22,7 +22,11 @@ or compute the closest point on the surface of a mesh with respect to one
 or more query points.
 It builds an internal acceleration structure to speed up those queries.
 
-This class supports the CPU device and SYCL GPU device.
+This class supports the CPU device and the SYCL GPU device for ray-casting
+operations (``cast_rays``, ``test_occlusions``, ``count_intersections``,
+``list_intersections``). Closest-point and distance queries
+(``compute_closest_points``, ``compute_distance``, ``compute_signed_distance``,
+``compute_occupancy``) currently support only the CPU device.
 
 The following shows how to create a scene and compute ray intersections::
 
@@ -286,6 +290,9 @@ An example of using ray_splits::
                          "query_points"_a, "nthreads"_a = 0, R"doc(
 Computes the closest points on the surfaces of the scene.
 
+Note:
+    Currently supports only the CPU device.
+
 Args:
     query_points (open3d.core.Tensor): A tensor with >=2 dims, shape {.., 3},
         and Dtype Float32 describing the query points.
@@ -321,6 +328,9 @@ Returns:
     raycasting_scene.def("compute_distance", &RaycastingScene::ComputeDistance,
                          "query_points"_a, "nthreads"_a = 0, R"doc(
 Computes the distance to the surface of the scene.
+
+Note:
+    Currently supports only the CPU device.
 
 Args:
     query_points (open3d.core.Tensor): A tensor with >=2 dims, shape {.., 3},

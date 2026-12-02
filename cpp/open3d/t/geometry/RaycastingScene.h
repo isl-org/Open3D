@@ -26,7 +26,12 @@ namespace geometry {
 /// or more query points.
 /// It builds an internal acceleration structure to speed up those queries.
 ///
-/// This class supports only the CPU device.
+/// This class supports the CPU device and the SYCL GPU device for ray-casting
+/// operations (\ref CastRays, \ref TestOcclusions, \ref CountIntersections,
+/// \ref ListIntersections). Closest-point and distance queries
+/// (\ref ComputeClosestPoints, \ref ComputeDistance,
+/// \ref ComputeSignedDistance, \ref ComputeOccupancy) currently support only
+/// the CPU device.
 class RaycastingScene {
 public:
     /// \brief Default Constructor.
