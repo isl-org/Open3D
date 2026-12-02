@@ -76,6 +76,8 @@ target_sources(open3d_torch_ops PRIVATE
     misc/ReduceSubarraysSumOpKernel.cpp
     misc/ReduceSubarraysSumOps.cpp
     misc/RoiPoolOps.cpp
+    misc/SparseGridSample3DOps.cpp
+    misc/SubmanifoldNeighborsOps.cpp
     misc/VoxelizeOpKernel.cpp
     misc/VoxelizeOps.cpp
     misc/VoxelPoolingOpKernel.cpp
@@ -169,6 +171,8 @@ if (BUILD_SYCL_MODULE)
         misc/KnnSearchOpKernelSYCL.cpp
         misc/RaggedToDenseOpKernelSYCL.cpp
         misc/ReduceSubarraysSumOpKernelSYCL.cpp
+        misc/SparseGridSample3DOpKernelSYCL.cpp
+        misc/SubmanifoldNeighborsOpKernelSYCL.cpp
         misc/VoxelizeOpKernelSYCL.cpp
     )
 
