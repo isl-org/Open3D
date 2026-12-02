@@ -90,6 +90,35 @@ template <>
 inline TorchDtype_t ToTorchDtype<double>() {
     return torch::kFloat64;
 }
+template <>
+inline TorchDtype_t ToTorchDtype<at::Half>() {
+    return torch::kFloat16;
+}
+template <>
+inline TorchDtype_t ToTorchDtype<at::BFloat16>() {
+    return torch::kBFloat16;
+}
+
+#ifdef SYCL_LANGUAGE_VERSION
+#include <sycl/sycl.hpp>
+
+// Maps PyTorch host scalar types to their bit-identical SYCL device types
+// (at::Half <-> sycl::half, at::BFloat16 <-> sycl::ext::oneapi::bfloat16).
+template <class T>
+struct TorchToSYCLType {
+    using type = T;
+};
+template <>
+struct TorchToSYCLType<at::Half> {
+    using type = sycl::half;
+};
+template <>
+struct TorchToSYCLType<at::BFloat16> {
+    using type = sycl::ext::oneapi::bfloat16;
+};
+template <class T>
+using TorchToSYCLType_t = typename TorchToSYCLType<T>::type;
+#endif
 
 // convenience function for comparing standard types with torch types
 template <class T, class TDtype>

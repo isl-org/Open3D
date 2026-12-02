@@ -69,45 +69,52 @@ sycl::event FillColumnSYCL(sycl::queue& queue,
                     const size_t lid = item.get_local_id(0);
                     const size_t lsize = item.get_local_range(0);
 
-                    TReal normalizer = TReal(0);
+                    float normalizer = 0.0f;
                     if (normalize) {
                         if (neighbor_importance) {
-                            TReal local_sum = TReal(0);
+                            float local_sum = 0.0f;
                             for (int64_t n_idx = neighbor_start +
                                                  static_cast<int64_t>(lid);
                                  n_idx < neighbor_end;
                                  n_idx += static_cast<int64_t>(lsize)) {
-                                local_sum += neighbors_importance[n_idx];
+                                local_sum += static_cast<float>(
+                                        neighbors_importance[n_idx]);
                             }
                             normalizer = sycl::reduce_over_group(
-                                    group, local_sum, sycl::plus<TReal>());
+                                    group, local_sum, sycl::plus<float>());
                         } else {
-                            normalizer = TReal(neighbor_end - neighbor_start);
+                            normalizer = static_cast<float>(neighbor_end -
+                                                            neighbor_start);
                         }
                     }
 
                     for (int64_t n_idx = neighbor_start; n_idx < neighbor_end;
                          ++n_idx) {
                         const TIndex inp_idx = neighbors_index[n_idx];
-                        const TReal n_importance =
+                        const float n_importance =
                                 neighbor_importance
-                                        ? neighbors_importance[n_idx]
-                                        : TReal(1);
+                                        ? static_cast<float>(
+                                                  neighbors_importance[n_idx])
+                                        : 1.0f;
                         const int kernel_idx = neighbors_kernel_index[n_idx];
 
-                        TReal importance = TReal(1);
+                        float importance = 1.0f;
                         if (point_importance)
-                            importance = inp_importance[inp_idx];
+                            importance =
+                                    static_cast<float>(inp_importance[inp_idx]);
                         if (neighbor_importance) importance *= n_importance;
-                        if (normalize && normalizer != 0)
+                        if (normalize && normalizer != 0.0f)
                             importance /= normalizer;
 
                         for (int ic = static_cast<int>(lid); ic < in_channels;
                              ic += static_cast<int>(lsize)) {
                             out_column[kernel_idx * in_channels + ic] =
-                                    importance *
-                                    inp_features[size_t(inp_idx) * in_channels +
-                                                 ic];
+                                    static_cast<TReal>(
+                                            importance *
+                                            static_cast<float>(
+                                                    inp_features[size_t(inp_idx) *
+                                                                         in_channels +
+                                                                 ic]));
                         }
                     }
                 });
@@ -170,12 +177,12 @@ sycl::event FillColumnTransposeSYCL(
                         const TIndex inp_idx = neighbors_index[n_idx];
                         const int kernel_idx = neighbors_kernel_index[n_idx];
 
-                        TReal normalizer = TReal(1);
+                        float normalizer = 1.0f;
                         if (normalize) {
                             if (inp_neighbors_importance_sum) {
-                                if (inp_neighbors_importance_sum[inp_idx] != 0)
-                                    normalizer /= inp_neighbors_importance_sum
-                                            [inp_idx];
+                                const float imp_sum = static_cast<float>(
+                                        inp_neighbors_importance_sum[inp_idx]);
+                                if (imp_sum != 0.0f) normalizer /= imp_sum;
                             } else {
                                 const int64_t inp_neighbor_start =
                                         inp_neighbors_prefix_sum[inp_idx];
@@ -188,27 +195,30 @@ sycl::event FillColumnTransposeSYCL(
                                 const int64_t num_inp_neighbors =
                                         inp_neighbor_end - inp_neighbor_start;
                                 if (num_inp_neighbors > 0)
-                                    normalizer /= TReal(num_inp_neighbors);
+                                    normalizer /= static_cast<float>(
+                                            num_inp_neighbors);
                             }
                         }
 
                         for (int ic = static_cast<int>(lid); ic < in_channels;
                              ic += static_cast<int>(lsize)) {
-                            TReal infeat =
+                            float infeat = static_cast<float>(
                                     inp_features[size_t(inp_idx) * in_channels +
-                                                 ic];
+                                                 ic]);
                             if (neighbor_importance)
-                                infeat *= neighbors_importance[n_idx];
+                                infeat *= static_cast<float>(
+                                        neighbors_importance[n_idx]);
                             if (normalize) infeat *= normalizer;
 
-                            sycl::atomic_ref<
-                                    TReal, sycl::memory_order::relaxed,
-                                    sycl::memory_scope::device,
-                                    sycl::access::address_space::global_space>
-                                    out_ref(out_column[kernel_idx *
-                                                               in_channels +
-                                                       ic]);
-                            out_ref.fetch_add(infeat);
+                            // Each work-group owns a distinct out_column and
+                            // each work-item owns distinct ic lanes across the
+                            // sequential n_idx loop, so no concurrent writers
+                            // exist for out_column[out_offset].
+                            const int out_offset =
+                                    kernel_idx * in_channels + ic;
+                            out_column[out_offset] = static_cast<TReal>(
+                                    static_cast<float>(out_column[out_offset]) +
+                                    infeat);
                         }
                     }
                 });
@@ -242,6 +252,10 @@ sycl::event FillColumnTransposeSYCL(
 
 INSTANTIATE(float, int32_t, int16_t)
 INSTANTIATE(float, int32_t, uint8_t)
+INSTANTIATE(sycl::half, int32_t, int16_t)
+INSTANTIATE(sycl::half, int32_t, uint8_t)
+INSTANTIATE(sycl::ext::oneapi::bfloat16, int32_t, int16_t)
+INSTANTIATE(sycl::ext::oneapi::bfloat16, int32_t, uint8_t)
 
 #undef INSTANTIATE
 

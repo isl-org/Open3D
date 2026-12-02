@@ -41,7 +41,9 @@ sycl::event MultiplyColumnsSYCL(sycl::queue& queue,
                     const size_t idx = item.get_global_id(0);
                     if (idx >= n) return;
                     const size_t col = idx / rows;
-                    col_major_matrix[idx] *= vector[col];
+                    col_major_matrix[idx] = static_cast<T>(
+                            static_cast<float>(col_major_matrix[idx]) *
+                            static_cast<float>(vector[col]));
                 });
     });
 }
@@ -67,27 +69,28 @@ sycl::event MultiplyAndCopyColumnsSYCL(sycl::queue& queue,
                     const size_t idx = item.get_global_id(0);
                     if (idx >= n) return;
                     const size_t col = idx / rows;
-                    out_ptr[idx] = col_major_matrix[idx] * vector[col];
+                    out_ptr[idx] = static_cast<T>(
+                            static_cast<float>(col_major_matrix[idx]) *
+                            static_cast<float>(vector[col]));
                 });
     });
 }
 
-template sycl::event MultiplyColumnsSYCL<float>(
-        sycl::queue& queue,
-        size_t rows,
-        size_t cols,
-        float* col_major_matrix,
-        const float* const vector,
-        const std::vector<sycl::event>& deps);
+#define INSTANTIATE_MULTIPLY_COLUMNS(T)                                   \
+    template sycl::event MultiplyColumnsSYCL<T>(                          \
+            sycl::queue & queue, size_t rows, size_t cols,                \
+            T * col_major_matrix, const T* const vector,                  \
+            const std::vector<sycl::event>& deps);                        \
+    template sycl::event MultiplyAndCopyColumnsSYCL<T>(                   \
+            sycl::queue & queue, size_t rows, size_t cols, T * out_ptr,   \
+            const T* const col_major_matrix, const T* const vector,       \
+            const std::vector<sycl::event>& deps);
 
-template sycl::event MultiplyAndCopyColumnsSYCL<float>(
-        sycl::queue& queue,
-        size_t rows,
-        size_t cols,
-        float* out_ptr,
-        const float* const col_major_matrix,
-        const float* const vector,
-        const std::vector<sycl::event>& deps);
+INSTANTIATE_MULTIPLY_COLUMNS(float)
+INSTANTIATE_MULTIPLY_COLUMNS(sycl::half)
+INSTANTIATE_MULTIPLY_COLUMNS(sycl::ext::oneapi::bfloat16)
+
+#undef INSTANTIATE_MULTIPLY_COLUMNS
 
 namespace {
 

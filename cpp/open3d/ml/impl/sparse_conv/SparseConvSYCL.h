@@ -131,18 +131,19 @@ void SparseConvComputeFeaturesSYCL(sycl::queue& queue,
         const int k = num_kernel_elements * in_channels;
         const int n = static_cast<int>(num_cols_this_run);
         const float alpha = 1;
-        const float* const A = filter;
+        const TFeat* const A = filter;
         const int lda = m;
-        const float* const B = columns;
+        const TFeat* const B = columns;
         const int ldb = k;
         const float beta = 1;
-        float* C = out_features + run_i * num_cols_per_run * out_channels;
+        TOut* C = out_features + run_i * num_cols_per_run * out_channels;
         const int ldc = m;
 
-        prev_gemm_event = GemmColumnMajorSYCL<cutlass::layout::ColumnMajor,
-                                              cutlass::layout::ColumnMajor>(
-                queue, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc, allow_tf32,
-                {fill_column_event});
+        prev_gemm_event =
+                GemmColumnMajorSYCL<cutlass::layout::ColumnMajor,
+                                    cutlass::layout::ColumnMajor, TFeat>(
+                        queue, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc,
+                        allow_tf32, {fill_column_event});
     }
 }
 

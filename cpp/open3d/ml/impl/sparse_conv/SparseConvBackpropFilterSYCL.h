@@ -126,22 +126,23 @@ void SparseConvBackpropFilterSYCL(sycl::queue& queue,
         const int k = static_cast<int>(num_cols_this_run);
         const int n = num_kernel_elements * in_channels;
         const float alpha = 1;
-        const float* const A =
+        const TFeat* const A =
                 out_features_gradient + run_i * num_cols_per_run * out_channels;
         const int lda = m;
-        const float* const B = columns;
+        const TFeat* const B = columns;
         const int ldb = n;
         const float beta = 1;
-        float* C = filter_backprop;
+        TOut* C = filter_backprop;
         const int ldc = m;
 
         // fill_column_event already transitively depends on prev_gemm_event
         // (see above), so this is sufficient to also order this GEMM after
         // the previous one's accumulation into filter_backprop.
-        prev_gemm_event = GemmColumnMajorSYCL<cutlass::layout::ColumnMajor,
-                                              cutlass::layout::RowMajor>(
-                queue, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc, allow_tf32,
-                {fill_column_event});
+        prev_gemm_event =
+                GemmColumnMajorSYCL<cutlass::layout::ColumnMajor,
+                                    cutlass::layout::RowMajor, TFeat>(
+                        queue, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc,
+                        allow_tf32, {fill_column_event});
     }
 }
 

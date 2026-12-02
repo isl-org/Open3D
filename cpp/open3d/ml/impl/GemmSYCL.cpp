@@ -407,6 +407,221 @@ std::pair<cutlass::Status, sycl::event> RunGemmIeeeFp32RowMajorOutput(
     return {status, done};
 }
 
+/// Runs alpha * op(A) * op(B) + beta * C on the Intel Xe DPAS path via
+/// sycl-tla for 16-bit fp16/bf16 inputs and outputs with float32 accumulation,
+/// producing a RowMajor (M x N) output D (D may alias C).
+template <class TileShape, class LayoutA, class LayoutB, class CutlassT, class T>
+std::pair<cutlass::Status, sycl::event> RunGemmXmxHalfRowMajorOutput(
+        sycl::queue& queue,
+        int m,
+        int n,
+        int k,
+        float alpha,
+        const T* A,
+        int64_t lda,
+        const T* B,
+        int64_t ldb,
+        float beta,
+        const T* C,
+        int64_t ldc,
+        T* D,
+        int64_t ldd,
+        const std::vector<sycl::event>& deps = {}) {
+    using ElementA = CutlassT;
+    using ElementB = CutlassT;
+    using ElementAccumulator = float;
+    using ElementC = CutlassT;
+    using ElementOutput = CutlassT;
+    using ElementComputeEpilogue = float;
+
+    using LayoutC = cutlass::layout::RowMajor;
+    using LayoutD = cutlass::layout::RowMajor;
+
+    // 128-bit alignment = 8 elements for 16-bit fp16/bf16.
+    constexpr int AlignmentA = 8;
+    constexpr int AlignmentB = 8;
+    constexpr int AlignmentC = 8;
+    constexpr int AlignmentD = 8;
+
+    using CollectiveMainloop = cutlass::gemm::collective::CollectiveBuilder<
+            cutlass::arch::IntelXe, cutlass::arch::OpClassTensorOp, ElementA,
+            LayoutA, AlignmentA, ElementB, LayoutB, AlignmentB,
+            ElementAccumulator, TileShape,
+            cute::Shape<cute::_1, cute::_1, cute::_1>,
+            cutlass::gemm::collective::StageCountAuto,
+            cutlass::gemm::collective::KernelScheduleAuto>::CollectiveOp;
+
+    using CollectiveEpilogue = cutlass::epilogue::collective::CollectiveBuilder<
+            cutlass::arch::IntelXe, cutlass::arch::OpClassTensorOp, TileShape,
+            cute::Shape<cute::_1, cute::_1, cute::_1>,
+            cutlass::epilogue::collective::EpilogueTileAuto,
+            ElementComputeEpilogue, ElementAccumulator, ElementC, LayoutC,
+            AlignmentC, ElementOutput, LayoutD, AlignmentD,
+            cutlass::epilogue::collective::EpilogueScheduleAuto>::CollectiveOp;
+
+    using GemmKernel = cutlass::gemm::kernel::GemmUniversal<
+            cute::Shape<int, int, int, int>, CollectiveMainloop,
+            CollectiveEpilogue>;
+
+    using Gemm = cutlass::gemm::device::GemmUniversalAdapter<GemmKernel>;
+
+    using StrideA = typename Gemm::GemmKernel::StrideA;
+    using StrideB = typename Gemm::GemmKernel::StrideB;
+    using StrideC = typename Gemm::GemmKernel::StrideC;
+    using StrideD = typename Gemm::GemmKernel::StrideD;
+
+    StrideA stride_A = MakeStrideA<LayoutA>(lda);
+    StrideB stride_B = MakeStrideB<LayoutB>(ldb);
+    StrideC stride_C = cute::make_stride(ldc, cute::Int<1>{}, int64_t(0));
+    StrideD stride_D = cute::make_stride(ldd, cute::Int<1>{}, int64_t(0));
+
+    cutlass::KernelHardwareInfo hw_info;
+    hw_info.sm_count = static_cast<int>(
+            open3d::core::sy::SYCLContext::GetInstance().GetComputeUnits(
+                    queue.get_device()));
+
+    typename Gemm::GemmKernel::Arguments arguments{
+            cutlass::gemm::GemmUniversalMode::kGemm,
+            {m, n, k, 1},
+            {reinterpret_cast<const ElementA*>(A), stride_A,
+             reinterpret_cast<const ElementB*>(B), stride_B},
+            {{alpha, beta},
+             reinterpret_cast<const ElementC*>(C),
+             stride_C,
+             reinterpret_cast<ElementOutput*>(D),
+             stride_D},
+            hw_info};
+
+    Gemm gemm_op;
+    size_t workspace_size = Gemm::get_workspace_size(arguments);
+    void* workspace = nullptr;
+    if (workspace_size > 0) {
+        workspace = sycl::malloc_device(workspace_size, queue);
+    }
+
+    auto status = gemm_op.can_implement(arguments);
+    if (status != cutlass::Status::kSuccess) {
+        if (workspace) sycl::free(workspace, queue);
+        return {status, sycl::event()};
+    }
+    status = gemm_op.initialize(arguments, workspace, &queue);
+    if (status != cutlass::Status::kSuccess) {
+        if (workspace) sycl::free(workspace, queue);
+        return {status, sycl::event()};
+    }
+    if (!deps.empty()) {
+        queue.ext_oneapi_submit_barrier(deps);
+    }
+    status = gemm_op.run(&queue);
+    sycl::event done = queue.ext_oneapi_submit_barrier();
+    if (workspace) {
+        queue.submit([&](sycl::handler& cgh) {
+            cgh.depends_on(done);
+            cgh.host_task(
+                    [workspace, &queue]() { sycl::free(workspace, queue); });
+        });
+    }
+    return {status, done};
+}
+
+/// Fallback for unaligned 16-bit fp16/bf16 GEMM shapes: widens operands to
+/// float32, runs the device-agnostic IEEE fp32 GEMM, and narrows the output
+/// back to T. Keeps all shapes (including odd channel/column counts) working.
+template <class LayoutA, class LayoutB, class T>
+std::pair<cutlass::Status, sycl::event> RunGemmHalfViaFp32Fallback(
+        sycl::queue& queue,
+        int m,
+        int n,
+        int k,
+        float alpha,
+        const T* A,
+        int64_t lda,
+        const T* B,
+        int64_t ldb,
+        float beta,
+        T* C,
+        int64_t ldc,
+        const std::vector<sycl::event>& deps = {}) {
+    const int64_t rows_a =
+            cute::is_same_v<LayoutA, cutlass::layout::RowMajor> ? m : k;
+    const int64_t cols_a =
+            cute::is_same_v<LayoutA, cutlass::layout::RowMajor> ? k : m;
+    const int64_t rows_b =
+            cute::is_same_v<LayoutB, cutlass::layout::RowMajor> ? k : n;
+    const int64_t cols_b =
+            cute::is_same_v<LayoutB, cutlass::layout::RowMajor> ? n : k;
+
+    const size_t size_a = static_cast<size_t>(rows_a) * cols_a;
+    const size_t size_b = static_cast<size_t>(rows_b) * cols_b;
+    const size_t size_c = static_cast<size_t>(m) * n;
+
+    float* A_f = sycl::malloc_device<float>(size_a, queue);
+    float* B_f = sycl::malloc_device<float>(size_b, queue);
+    float* C_f = sycl::malloc_device<float>(size_c, queue);
+
+    auto cast_in_a = queue.submit([&](sycl::handler& cgh) {
+        cgh.depends_on(deps);
+        cgh.parallel_for(sycl::range<1>(size_a), [=](sycl::id<1> idx) {
+            const int64_t r = static_cast<int64_t>(idx[0]) / cols_a;
+            const int64_t c = static_cast<int64_t>(idx[0]) % cols_a;
+            A_f[idx[0]] = static_cast<float>(A[r * lda + c]);
+        });
+    });
+    auto cast_in_b = queue.submit([&](sycl::handler& cgh) {
+        cgh.depends_on(deps);
+        cgh.parallel_for(sycl::range<1>(size_b), [=](sycl::id<1> idx) {
+            const int64_t r = static_cast<int64_t>(idx[0]) / cols_b;
+            const int64_t c = static_cast<int64_t>(idx[0]) % cols_b;
+            B_f[idx[0]] = static_cast<float>(B[r * ldb + c]);
+        });
+    });
+    sycl::event cast_in_c;
+    if (beta != 0.0f) {
+        cast_in_c = queue.submit([&](sycl::handler& cgh) {
+            cgh.depends_on(deps);
+            cgh.parallel_for(sycl::range<1>(size_c), [=](sycl::id<1> idx) {
+                const int64_t r = static_cast<int64_t>(idx[0]) / n;
+                const int64_t c = static_cast<int64_t>(idx[0]) % n;
+                C_f[idx[0]] = static_cast<float>(C[r * ldc + c]);
+            });
+        });
+    } else {
+        cast_in_c = queue.fill(C_f, 0.0f, size_c, deps);
+    }
+
+    auto gemm_res = RunGemmIeeeFp32RowMajorOutput<
+            cute::Shape<cute::_16, cute::_16, cute::_8>, LayoutA, LayoutB>(
+            queue, m, n, k, alpha, A_f, cols_a, B_f, cols_b, beta, C_f, n, C_f,
+            n, {cast_in_a, cast_in_b, cast_in_c});
+
+    if (gemm_res.first != cutlass::Status::kSuccess) {
+        sycl::free(A_f, queue);
+        sycl::free(B_f, queue);
+        sycl::free(C_f, queue);
+        return gemm_res;
+    }
+
+    sycl::event cast_out = queue.submit([&](sycl::handler& cgh) {
+        cgh.depends_on(gemm_res.second);
+        cgh.parallel_for(sycl::range<1>(size_c), [=](sycl::id<1> idx) {
+            const int64_t r = static_cast<int64_t>(idx[0]) / n;
+            const int64_t c = static_cast<int64_t>(idx[0]) % n;
+            C[r * ldc + c] = static_cast<T>(C_f[idx[0]]);
+        });
+    });
+
+    queue.submit([&](sycl::handler& cgh) {
+        cgh.depends_on(cast_out);
+        cgh.host_task([A_f, B_f, C_f, &queue]() {
+            sycl::free(A_f, queue);
+            sycl::free(B_f, queue);
+            sycl::free(C_f, queue);
+        });
+    });
+
+    return {cutlass::Status::kSuccess, cast_out};
+}
+
 /// Collective (work-group) tile shape. Small per-chunk GEMMs are typical of
 /// the conv ops (~32 output columns per run, see
 /// SparseConvSYCL.h/ContinuousConvSYCL.h), and `can_implement`'s outcome does
@@ -415,6 +630,7 @@ std::pair<cutlass::Status, sycl::event> RunGemmIeeeFp32RowMajorOutput(
 /// always predicated, not rejected), so a single tile per precision path is
 /// sufficient; there is no correctness reason to probe multiple tiles.
 using Tile = cute::Shape<cute::_16, cute::_16, cute::_8>;
+using TileHalf = cute::Shape<cute::_16, cute::_16, cute::_16>;
 
 /// GEMM arguments bundled to keep the dispatch below readable. Holds
 /// references/pointers to caller-owned data; scoped to a single
@@ -451,25 +667,34 @@ std::pair<cutlass::Status, sycl::event> RunIeee(const GemmArgs& a) {
             a.C, a.ldc, a.D, a.ldd, a.deps);
 }
 
-/// True if `value` is a multiple of the sycl-tla 128-bit (4-fp32-element)
-/// alignment requirement checked by the TF32/XMX path's `can_implement`
-/// (see the AlignmentA/B/C/D comment in RunGemmXmxTf32RowMajorOutput above).
-bool IsTf32Aligned(int64_t value) { return value % 4 == 0; }
+/// True if `value` is a multiple of `align` elements.
+bool IsAligned(int64_t value, int64_t align) { return value % align == 0; }
+
+template <class T>
+struct SyclToCutlassType;
+template <>
+struct SyclToCutlassType<sycl::half> {
+    using type = cutlass::half_t;
+};
+template <>
+struct SyclToCutlassType<sycl::ext::oneapi::bfloat16> {
+    using type = cutlass::bfloat16_t;
+};
 
 }  // namespace sycl_gemm_detail
 
-template <class LayoutA, class LayoutB>
+template <class LayoutA, class LayoutB, class T>
 sycl::event GemmColumnMajorSYCL(sycl::queue& queue,
                                 int m,
                                 int n,
                                 int k,
                                 float alpha,
-                                const float* A,
+                                const T* A,
                                 int64_t lda,
-                                const float* B,
+                                const T* B,
                                 int64_t ldb,
                                 float beta,
-                                float* C,
+                                T* C,
                                 int64_t ldc,
                                 bool allow_tf32,
                                 const std::vector<sycl::event>& deps) {
@@ -480,84 +705,109 @@ sycl::event GemmColumnMajorSYCL(sycl::queue& queue,
     using SwappedLayoutA = typename TransposeLayout<LayoutB>::type;
     using SwappedLayoutB = typename TransposeLayout<LayoutA>::type;
 
-    const GemmArgs args{queue, n,    m, k,   alpha, B,   ldb, A,
-                        lda,   beta, C, ldc, C,     ldc, deps};
+    if constexpr (std::is_same_v<T, float>) {
+        const GemmArgs args{queue, n,    m, k,   alpha, B,   ldb, A,
+                            lda,   beta, C, ldc, C,     ldc, deps};
 
-    // TF32/XMX requires every contiguous operand extent (lda, ldb, ldc, and
-    // m/n/k themselves -- the un-swapped, caller-facing values) to be a
-    // multiple of 4 elements (see AlignmentA/B/C/D above); anything else
-    // silently fails `can_implement`, so check up front and fall back to the
-    // IEEE fp32 path with a warning rather than relying on that failure.
-    if (allow_tf32 &&
-        !(IsTf32Aligned(lda) && IsTf32Aligned(ldb) && IsTf32Aligned(ldc) &&
-          IsTf32Aligned(m) && IsTf32Aligned(n) && IsTf32Aligned(k))) {
-        static std::once_flag warned_once;
-        std::call_once(warned_once, [&]() {
-            utility::LogWarning(
-                    "GemmSYCL: allow_tf32 was requested, but the operand "
-                    "shape/strides (m={}, n={}, k={}, lda={}, ldb={}, "
-                    "ldc={}) are not all multiples of 4 elements, which the "
-                    "TF32/XMX path requires. Falling back to the IEEE fp32 "
-                    "path for this and all other unaligned problem shapes.",
-                    m, n, k, lda, ldb, ldc);
-        });
-        allow_tf32 = false;
-    }
+        // TF32/XMX requires every contiguous operand extent (lda, ldb, ldc,
+        // and m/n/k themselves -- the un-swapped, caller-facing values) to be
+        // a multiple of 4 elements (see AlignmentA/B/C/D above); anything else
+        // silently fails `can_implement`, so check up front and fall back to
+        // the IEEE fp32 path with a warning rather than relying on that
+        // failure.
+        if (allow_tf32 &&
+            !(IsAligned(lda, 4) && IsAligned(ldb, 4) && IsAligned(ldc, 4) &&
+              IsAligned(m, 4) && IsAligned(n, 4) && IsAligned(k, 4))) {
+            static std::once_flag warned_once;
+            std::call_once(warned_once, [&]() {
+                utility::LogWarning(
+                        "GemmSYCL: allow_tf32 was requested, but the operand "
+                        "shape/strides (m={}, n={}, k={}, lda={}, ldb={}, "
+                        "ldc={}) are not all multiples of 4 elements, which "
+                        "the TF32/XMX path requires. Falling back to the IEEE "
+                        "fp32 path for this and all other unaligned problem "
+                        "shapes.",
+                        m, n, k, lda, ldb, ldc);
+            });
+            allow_tf32 = false;
+        }
 
-    std::pair<cutlass::Status, sycl::event> result{
-            cutlass::Status::kErrorNotSupported, sycl::event()};
-    if (allow_tf32) {
-        result = RunTf32<SwappedLayoutA, SwappedLayoutB>(args);
+        std::pair<cutlass::Status, sycl::event> result{
+                cutlass::Status::kErrorNotSupported, sycl::event()};
+        if (allow_tf32) {
+            result = RunTf32<SwappedLayoutA, SwappedLayoutB>(args);
+        }
+        if (result.first != cutlass::Status::kSuccess) {
+            result = RunIeee<SwappedLayoutA, SwappedLayoutB>(args);
+        }
+        if (result.first != cutlass::Status::kSuccess) {
+            std::ostringstream msg;
+            msg << "GemmSYCL: sycl-tla GEMM cannot implement problem m=" << m
+                << ", n=" << n << ", k=" << k << ", lda=" << lda
+                << ", ldb=" << ldb << ", ldc=" << ldc
+                << (allow_tf32 ? " (TF32 XMX)" : " (IEEE fp32)");
+            throw std::runtime_error(msg.str());
+        }
+        return result.second;
+    } else {
+        (void)allow_tf32;
+        using CutlassT = typename SyclToCutlassType<T>::type;
+        std::pair<cutlass::Status, sycl::event> result{
+                cutlass::Status::kErrorNotSupported, sycl::event()};
+        if (IsAligned(lda, 8) && IsAligned(ldb, 8) && IsAligned(ldc, 8) &&
+            IsAligned(m, 8) && IsAligned(n, 8) && IsAligned(k, 8)) {
+            result = RunGemmXmxHalfRowMajorOutput<TileHalf, SwappedLayoutA,
+                                                  SwappedLayoutB, CutlassT, T>(
+                    queue, n, m, k, alpha, B, ldb, A, lda, beta, C, ldc, C, ldc,
+                    deps);
+        }
+        if (result.first != cutlass::Status::kSuccess) {
+            result = RunGemmHalfViaFp32Fallback<SwappedLayoutA, SwappedLayoutB,
+                                                T>(queue, n, m, k, alpha, B,
+                                                   ldb, A, lda, beta, C, ldc,
+                                                   deps);
+        }
+        if (result.first != cutlass::Status::kSuccess) {
+            std::ostringstream msg;
+            msg << "GemmSYCL: sycl-tla half/bf16 GEMM cannot implement "
+                   "problem m="
+                << m << ", n=" << n << ", k=" << k << ", lda=" << lda
+                << ", ldb=" << ldb << ", ldc=" << ldc;
+            throw std::runtime_error(msg.str());
+        }
+        return result.second;
     }
-    if (result.first != cutlass::Status::kSuccess) {
-        result = RunIeee<SwappedLayoutA, SwappedLayoutB>(args);
-    }
-    if (result.first != cutlass::Status::kSuccess) {
-        std::ostringstream msg;
-        msg << "GemmSYCL: sycl-tla GEMM cannot implement problem m=" << m
-            << ", n=" << n << ", k=" << k << ", lda=" << lda << ", ldb=" << ldb
-            << ", ldc=" << ldc << (allow_tf32 ? " (TF32 XMX)" : " (IEEE fp32)");
-        throw std::runtime_error(msg.str());
-    }
-    return result.second;
 }
 
 // The only two layout combinations used by Open3D's conv ops: forward ops
 // pass both operands column-major (ContinuousConv.cuh), backprop-filter ops
 // pass A column-major and B row-major (ContinuousConvBackpropFilter.cuh).
-template sycl::event
-GemmColumnMajorSYCL<cutlass::layout::ColumnMajor, cutlass::layout::ColumnMajor>(
-        sycl::queue&,
-        int,
-        int,
-        int,
-        float,
-        const float*,
-        int64_t,
-        const float*,
-        int64_t,
-        float,
-        float*,
-        int64_t,
-        bool,
-        const std::vector<sycl::event>&);
+#define OPEN3D_INSTANTIATE_GEMM_SYCL(LAYOUT_A, LAYOUT_B, T)                   \
+    template sycl::event GemmColumnMajorSYCL<LAYOUT_A, LAYOUT_B, T>(          \
+            sycl::queue&, int, int, int, float, const T*, int64_t, const T*,  \
+            int64_t, float, T*, int64_t, bool,                                \
+            const std::vector<sycl::event>&);
 
-template sycl::event
-GemmColumnMajorSYCL<cutlass::layout::ColumnMajor, cutlass::layout::RowMajor>(
-        sycl::queue&,
-        int,
-        int,
-        int,
-        float,
-        const float*,
-        int64_t,
-        const float*,
-        int64_t,
-        float,
-        float*,
-        int64_t,
-        bool,
-        const std::vector<sycl::event>&);
+OPEN3D_INSTANTIATE_GEMM_SYCL(cutlass::layout::ColumnMajor,
+                             cutlass::layout::ColumnMajor,
+                             float)
+OPEN3D_INSTANTIATE_GEMM_SYCL(cutlass::layout::ColumnMajor,
+                             cutlass::layout::RowMajor,
+                             float)
+OPEN3D_INSTANTIATE_GEMM_SYCL(cutlass::layout::ColumnMajor,
+                             cutlass::layout::ColumnMajor,
+                             sycl::half)
+OPEN3D_INSTANTIATE_GEMM_SYCL(cutlass::layout::ColumnMajor,
+                             cutlass::layout::RowMajor,
+                             sycl::half)
+OPEN3D_INSTANTIATE_GEMM_SYCL(cutlass::layout::ColumnMajor,
+                             cutlass::layout::ColumnMajor,
+                             sycl::ext::oneapi::bfloat16)
+OPEN3D_INSTANTIATE_GEMM_SYCL(cutlass::layout::ColumnMajor,
+                             cutlass::layout::RowMajor,
+                             sycl::ext::oneapi::bfloat16)
+
+#undef OPEN3D_INSTANTIATE_GEMM_SYCL
 
 }  // namespace impl
 }  // namespace ml

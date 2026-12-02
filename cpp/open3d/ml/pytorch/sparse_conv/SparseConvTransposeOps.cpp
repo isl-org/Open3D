@@ -129,6 +129,10 @@ public:
         } else if (inp_features.is_xpu()) {
 #ifdef BUILD_SYCL_MODULE
             CALL(float, float, int32_t, uint8_t, ::SparseConvTransposeSYCL)
+            CALL(at::Half, at::Half, int32_t, uint8_t,
+                 ::SparseConvTransposeSYCL)
+            CALL(at::BFloat16, at::BFloat16, int32_t, uint8_t,
+                 ::SparseConvTransposeSYCL)
 #else
             TORCH_CHECK(false,
                         "SparseConvTranspose was not compiled with SYCL "
@@ -233,6 +237,8 @@ public:
         } else if (inp_features.is_xpu()) {
 #ifdef BUILD_SYCL_MODULE
             CALL(float, float, int32_t, uint8_t, SYCL)
+            CALL(at::Half, at::Half, int32_t, uint8_t, SYCL)
+            CALL(at::BFloat16, at::BFloat16, int32_t, uint8_t, SYCL)
 #else
             TORCH_CHECK(false,
                         "SparseConvTranspose backward was not compiled "

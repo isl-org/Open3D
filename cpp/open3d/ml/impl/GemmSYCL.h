@@ -66,56 +66,51 @@ namespace impl {
 ///                 allow_tf32, {fill_column_event});
 /// \endcode
 template <class LayoutA = cutlass::layout::ColumnMajor,
-          class LayoutB = cutlass::layout::ColumnMajor>
+          class LayoutB = cutlass::layout::ColumnMajor,
+          class T = float>
 sycl::event GemmColumnMajorSYCL(sycl::queue& queue,
                                 int m,
                                 int n,
                                 int k,
                                 float alpha,
-                                const float* A,
+                                const T* A,
                                 int64_t lda,
-                                const float* B,
+                                const T* B,
                                 int64_t ldb,
                                 float beta,
-                                float* C,
+                                T* C,
                                 int64_t ldc,
                                 bool allow_tf32 = false,
                                 const std::vector<sycl::event>& deps = {});
 
 // Explicit instantiation declarations; definitions live in GemmSYCL.cpp.
-extern template sycl::event
-GemmColumnMajorSYCL<cutlass::layout::ColumnMajor, cutlass::layout::ColumnMajor>(
-        sycl::queue&,
-        int,
-        int,
-        int,
-        float,
-        const float*,
-        int64_t,
-        const float*,
-        int64_t,
-        float,
-        float*,
-        int64_t,
-        bool,
-        const std::vector<sycl::event>&);
+#define OPEN3D_DECLARE_GEMM_SYCL(LAYOUT_A, LAYOUT_B, T)                   \
+    extern template sycl::event GemmColumnMajorSYCL<LAYOUT_A, LAYOUT_B,   \
+                                                    T>(                   \
+            sycl::queue&, int, int, int, float, const T*, int64_t,        \
+            const T*, int64_t, float, T*, int64_t, bool,                  \
+            const std::vector<sycl::event>&);
 
-extern template sycl::event
-GemmColumnMajorSYCL<cutlass::layout::ColumnMajor, cutlass::layout::RowMajor>(
-        sycl::queue&,
-        int,
-        int,
-        int,
-        float,
-        const float*,
-        int64_t,
-        const float*,
-        int64_t,
-        float,
-        float*,
-        int64_t,
-        bool,
-        const std::vector<sycl::event>&);
+OPEN3D_DECLARE_GEMM_SYCL(cutlass::layout::ColumnMajor,
+                         cutlass::layout::ColumnMajor,
+                         float)
+OPEN3D_DECLARE_GEMM_SYCL(cutlass::layout::ColumnMajor,
+                         cutlass::layout::RowMajor,
+                         float)
+OPEN3D_DECLARE_GEMM_SYCL(cutlass::layout::ColumnMajor,
+                         cutlass::layout::ColumnMajor,
+                         sycl::half)
+OPEN3D_DECLARE_GEMM_SYCL(cutlass::layout::ColumnMajor,
+                         cutlass::layout::RowMajor,
+                         sycl::half)
+OPEN3D_DECLARE_GEMM_SYCL(cutlass::layout::ColumnMajor,
+                         cutlass::layout::ColumnMajor,
+                         sycl::ext::oneapi::bfloat16)
+OPEN3D_DECLARE_GEMM_SYCL(cutlass::layout::ColumnMajor,
+                         cutlass::layout::RowMajor,
+                         sycl::ext::oneapi::bfloat16)
+
+#undef OPEN3D_DECLARE_GEMM_SYCL
 
 }  // namespace impl
 }  // namespace ml

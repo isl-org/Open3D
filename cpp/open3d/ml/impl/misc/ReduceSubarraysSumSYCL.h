@@ -16,6 +16,7 @@
 #pragma once
 
 #include <sycl/sycl.hpp>
+#include <type_traits>
 
 namespace open3d {
 namespace ml {
@@ -52,14 +53,20 @@ void ReduceSubarraysSumSYCL(sycl::queue& queue,
                     const size_t end_idx =
                             static_cast<size_t>(row_splits[i + 1]);
 
-                    T local_sum = T(0);
+                    using AccT = std::conditional_t<
+                            std::is_same_v<T, sycl::half> ||
+                                    std::is_same_v<T,
+                                                   sycl::ext::oneapi::bfloat16>,
+                            float,
+                            T>;
+                    AccT local_sum = AccT(0);
                     for (size_t j = begin_idx + lid; j < end_idx; j += wg) {
-                        local_sum += values[j];
+                        local_sum += static_cast<AccT>(values[j]);
                     }
-                    T sum = sycl::reduce_over_group(item.get_group(), local_sum,
-                                                    sycl::plus<T>());
+                    AccT sum = sycl::reduce_over_group(
+                            item.get_group(), local_sum, sycl::plus<AccT>());
                     if (lid == 0) {
-                        out_sums[i] = sum;
+                        out_sums[i] = static_cast<T>(sum);
                     }
                 });
     });
