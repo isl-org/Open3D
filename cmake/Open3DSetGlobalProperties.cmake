@@ -305,7 +305,13 @@ function(open3d_set_hip_properties target)
     # The hip_compat shim dir + cpp root are already on the include path for
     # every target (open3d_set_global_properties). Force-include the compat
     # header on the HIP TUs so its aliases precede any use regardless of each
-    # file's include order.
-    target_compile_options(${target} PRIVATE
-        "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-include ${PROJECT_SOURCE_DIR}/cpp/open3d/core/hip/CUDAToHIP.h>")
+    # file's include order (clang-cl spells -include as /FI).
+    set(compat_header ${PROJECT_SOURCE_DIR}/cpp/open3d/core/hip/CUDAToHIP.h)
+    if (CMAKE_HIP_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+        target_compile_options(${target} PRIVATE
+            "$<$<COMPILE_LANGUAGE:HIP>:/FI${compat_header}>")
+    else()
+        target_compile_options(${target} PRIVATE
+            "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-include ${compat_header}>")
+    endif()
 endfunction()

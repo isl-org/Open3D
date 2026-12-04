@@ -521,7 +521,15 @@ if(BUILD_CUDA_MODULE AND USE_HIP)
     # auto-detects the host GPU(s) (via rocm_agent_enumerator) and fails with a
     # fatal error if none is found -- so a build host with no AMD GPU must set the
     # arch explicitly rather than getting a silently-wrong default.
+    if(MSVC AND CMAKE_VERSION VERSION_LESS 4.3)
+        message(FATAL_ERROR "HIP with clang-cl requires CMake 4.3 or newer.")
+    endif()
     enable_language(HIP)
+    if(MSVC AND NOT CMAKE_HIP_STANDARD_LIBRARIES)
+        # CMake gives HIP-linked targets no default Windows system libraries
+        # with clang-cl (kernel32.lib, user32.lib, ...); use the C++ ones.
+        set(CMAKE_HIP_STANDARD_LIBRARIES "${CMAKE_CXX_STANDARD_LIBRARIES}")
+    endif()
     set(CMAKE_HIP_STANDARD 17)
     message(STATUS "Building with HIP for AMD architectures: ${CMAKE_HIP_ARCHITECTURES}")
 elseif(BUILD_CUDA_MODULE)
