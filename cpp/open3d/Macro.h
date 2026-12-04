@@ -60,7 +60,7 @@
 #define OPEN3D_ASSERT_1(condition) \
     OPEN3D_ASSERT_MSG(condition, "Assertion failed: " #condition)
 
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
 
 #include "open3d/core/CUDAUtils.h"
 
@@ -93,6 +93,24 @@ inline void Open3DSyclAssertReportAndTrap(const char *message) {
         if (!(condition)) {                                           \
             ::open3d::detail::Open3DSyclAssertReportAndTrap(message); \
         }                                                             \
+    } while (0)
+
+#elif defined(__HIPCC__)
+
+// Host pass of a HIP translation unit. clang type-checks __device__ function
+// bodies in this pass too and rejects a call to the host-only logger there, so
+// make the call from a __host__ __device__ lambda. The device pass takes the
+// branch above.
+#define OPEN3D_ASSERT_MSG(condition, message)                                \
+    do {                                                                     \
+        if (!(condition)) {                                                  \
+            const char *open3d_assert_function = OPEN3D_FUNCTION;            \
+            [&] __host__ __device__() {                                      \
+                ::open3d::utility::Logger::LogError_(__FILE__, __LINE__,     \
+                                                     open3d_assert_function, \
+                                                     "{}", message);         \
+            }();                                                             \
+        }                                                                    \
     } while (0)
 
 #else

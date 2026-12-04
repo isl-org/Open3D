@@ -89,7 +89,7 @@ OPEN3D_HOST_DEVICE OPEN3D_FORCE_INLINE void RotateNormalsKernel(
 
 #ifndef OPEN3D_SKIP_TRANSFORM_MAIN
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(__HIPCC__)
 void TransformPointsCUDA
 #elif defined(SYCL_LANGUAGE_VERSION)
 void TransformPointsSYCL
@@ -111,7 +111,7 @@ void TransformPointsCPU
     });
 }
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(__HIPCC__)
 void TransformNormalsCUDA
 #elif defined(SYCL_LANGUAGE_VERSION)
 void TransformNormalsSYCL
@@ -133,7 +133,7 @@ void TransformNormalsCPU
     });
 }
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(__HIPCC__)
 void RotatePointsCUDA
 #elif defined(SYCL_LANGUAGE_VERSION)
 void RotatePointsSYCL
@@ -157,7 +157,7 @@ void RotatePointsCPU
     });
 }
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(__HIPCC__)
 void RotateNormalsCUDA
 #elif defined(SYCL_LANGUAGE_VERSION)
 void RotateNormalsSYCL

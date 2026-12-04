@@ -15,8 +15,13 @@
 #include "open3d/utility/Logging.h"
 
 #ifdef BUILD_CUDA_MODULE
+#ifdef USE_HIP
+struct ihipStream_t;
+using cudaStream_t = ihipStream_t*;
+#else
 struct CUstream_st;
 using cudaStream_t = CUstream_st*;
+#endif
 #endif
 
 namespace open3d {
