@@ -179,8 +179,9 @@ function(open3d_set_global_properties target)
             # Option 2, at configure time: add /MP flag, no need to use Option 1
             # https://docs.microsoft.com/en-us/cpp/build/reference/mp-build-with-multiple-processes?view=vs-2019
             # Note: /MP is not compatible with the Intel oneAPI DPC++/C++
-            # compiler (icx) when SYCL offloading (-fsycl) is enabled
-            if(NOT BUILD_SYCL_MODULE)
+            # compiler (icx) when SYCL offloading (-fsycl) is enabled, and
+            # clang-cl ignores it with a warning
+            if(NOT BUILD_SYCL_MODULE AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
                 target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/MP>)
             endif()
             if(BUILD_GUI)

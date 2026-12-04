@@ -185,6 +185,13 @@ set(ExternalProject_CMAKE_ARGS
     -DCMAKE_MSVC_RUNTIME_LIBRARY:STRING=${CMAKE_MSVC_RUNTIME_LIBRARY}
     -DCMAKE_POSITION_INDEPENDENT_CODE=ON
     )
+if(WIN32 AND CMAKE_C_COMPILER_ID STREQUAL "Clang" AND
+   CMAKE_C_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+    # With clang-cl, Ninja's cmcldeps .rc dependency scan fails when a
+    # dependency launches every rule through ccache (assimp does when ccache
+    # is on the PATH).
+    list(APPEND ExternalProject_CMAKE_ARGS -DCMAKE_NINJA_CMCLDEPS_RC=OFF)
+endif()
 # Keep 3rd party symbols hidden from Open3D user code. Do not use if 3rd party
 # libraries throw exceptions that escape Open3D.
 set(ExternalProject_CMAKE_ARGS_hidden
