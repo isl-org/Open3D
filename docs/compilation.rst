@@ -458,34 +458,24 @@ specific GPU, or for several at once, e.g.
 architecture of the installed GPU.
 
 On Windows, build from a Visual Studio x64 Developer Command Prompt with the
-ROCm SDK's ``clang``/``clang++`` for all three languages and the Ninja
-generator. Several bundled host libraries do not build with clang on Windows,
-so take them from `vcpkg <https://vcpkg.io>`_ (triplet ``x64-windows``, built
-with the same MSVC toolset as the prompt):
-``vcpkg install tbb libjpeg-turbo openssl curl embree zeromq cppzmq pkgconf``.
-The vcpkg libraries use the DLL C runtime, hence
-``-DSTATIC_WINDOWS_RUNTIME=OFF``.
+ROCm SDK's ``clang-cl`` for all three languages and the Ninja generator. This
+needs CMake 4.3 or newer: older versions cannot use ``clang-cl`` as the HIP
+compiler.
 
 .. code-block:: bat
 
-    :: <rocm> is the ROCm SDK root, <vcpkg> is <vcpkg_root>\installed\x64-windows
+    :: <rocm> is the ROCm SDK root
     cmake -G Ninja -DCMAKE_BUILD_TYPE=Release ^
-          -DCMAKE_C_COMPILER=<rocm>/lib/llvm/bin/clang.exe ^
-          -DCMAKE_CXX_COMPILER=<rocm>/lib/llvm/bin/clang++.exe ^
-          -DCMAKE_HIP_COMPILER=<rocm>/lib/llvm/bin/clang++.exe ^
+          -DCMAKE_C_COMPILER=<rocm>/lib/llvm/bin/clang-cl.exe ^
+          -DCMAKE_CXX_COMPILER=<rocm>/lib/llvm/bin/clang-cl.exe ^
+          -DCMAKE_HIP_COMPILER=<rocm>/lib/llvm/bin/clang-cl.exe ^
           -DUSE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1151 ^
-          -DCMAKE_PREFIX_PATH="<rocm>;<vcpkg>" ^
-          -DPKG_CONFIG_EXECUTABLE=<vcpkg>/tools/pkgconf/pkgconf.exe ^
-          -DSTATIC_WINDOWS_RUNTIME=OFF ^
-          -DUSE_SYSTEM_TBB=ON -DUSE_SYSTEM_JPEG=ON -DUSE_SYSTEM_OPENSSL=ON ^
-          -DUSE_SYSTEM_CURL=ON -DUSE_SYSTEM_EMBREE=ON -DUSE_SYSTEM_ZEROMQ=ON ^
-          -DBUILD_GUI=OFF -DBUILD_WEBRTC=OFF -DBUILD_PYTHON_MODULE=OFF ^
+          -DCMAKE_PREFIX_PATH=<rocm> ^
+          -DBUILD_GUI=OFF -DBUILD_PYTHON_MODULE=OFF ^
           -DBUILD_ISPC_MODULE=OFF -DWITH_IPP=OFF ..
     cmake --build .
 
-CMake versions before 4.3 cannot use ``clang-cl`` as the HIP compiler, which is
-why the GNU-style ``clang++`` driver is used. At run time, put the ROCm SDK's
-``bin`` directory and ``<vcpkg>\bin`` on ``PATH``.
+At run time, put the ROCm SDK's ``bin`` directory on ``PATH``.
 
 .. note::
     ROCm support covers the core tensor and ``open3d.t``
