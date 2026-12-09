@@ -942,6 +942,118 @@ TriangleMesh &TriangleMesh::RemoveNonManifoldEdges() {
     return *this;
 }
 
+TriangleMesh &TriangleMesh::RepairNonManifoldEdges() {
+    if (triangles_.empty() || vertices_.empty()) {
+        return *this;
+    }
+
+    auto edges_to_triangles = GetEdgeToTrianglesMap();
+    bool has_non_manifold = false;
+    for (const auto &kv : edges_to_triangles) {
+        if (kv.second.size() > 2u) {
+            has_non_manifold = true;
+            break;
+        }
+    }
+    if (!has_non_manifold) {
+        return *this;
+    }
+
+    const size_t num_faces = triangles_.size();
+    const size_t num_corners = 3 * num_faces;
+    std::vector<int> parent(num_corners);
+    std::vector<uint8_t> rank(num_corners, 0);
+    for (size_t i = 0; i < num_corners; ++i) {
+        parent[i] = static_cast<int>(i);
+    }
+
+    auto Find = [&](int x) {
+        while (parent[x] != x) {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        return x;
+    };
+    auto Unite = [&](int a, int b) {
+        a = Find(a);
+        b = Find(b);
+        if (a == b) return;
+        if (rank[a] < rank[b]) std::swap(a, b);
+        parent[b] = a;
+        if (rank[a] == rank[b]) rank[a]++;
+    };
+
+    // Connect face-corners across manifold edges (edges shared by exactly 2
+    // faces). Non-manifold edges (>2 faces) are intentionally NOT linked, which
+    // cleanly splits vertices along non-manifold seams without deleting faces.
+    for (const auto &kv : edges_to_triangles) {
+        if (kv.second.size() != 2u) {
+            continue;
+        }
+        const int u = kv.first(0);
+        const int v = kv.first(1);
+        const int fa = kv.second[0];
+        const int fb = kv.second[1];
+        const Eigen::Vector3i &ta = triangles_[fa];
+        const Eigen::Vector3i &tb = triangles_[fb];
+
+        int ua = -1, va = -1, ub = -1, vb = -1;
+        for (int k = 0; k < 3; ++k) {
+            if (ta(k) == u) ua = k;
+            if (ta(k) == v) va = k;
+            if (tb(k) == u) ub = k;
+            if (tb(k) == v) vb = k;
+        }
+        if (ua >= 0 && ub >= 0) {
+            Unite(3 * fa + ua, 3 * fb + ub);
+        }
+        if (va >= 0 && vb >= 0) {
+            Unite(3 * fa + va, 3 * fb + vb);
+        }
+    }
+
+    const bool has_vert_normals = HasVertexNormals();
+    const bool has_vert_colors = HasVertexColors();
+
+    std::vector<int> root_to_new_vid(num_corners, -1);
+    std::vector<Eigen::Vector3d> new_vertices;
+    std::vector<Eigen::Vector3d> new_normals;
+    std::vector<Eigen::Vector3d> new_colors;
+    new_vertices.reserve(vertices_.size());
+    if (has_vert_normals) new_normals.reserve(vertices_.size());
+    if (has_vert_colors) new_colors.reserve(vertices_.size());
+
+    for (size_t f = 0; f < num_faces; ++f) {
+        for (int k = 0; k < 3; ++k) {
+            const int corner = static_cast<int>(3 * f + k);
+            const int root = Find(corner);
+            int new_vid = root_to_new_vid[root];
+            if (new_vid < 0) {
+                const int old_vid = triangles_[f](k);
+                new_vid = static_cast<int>(new_vertices.size());
+                root_to_new_vid[root] = new_vid;
+                new_vertices.push_back(vertices_[old_vid]);
+                if (has_vert_normals) {
+                    new_normals.push_back(vertex_normals_[old_vid]);
+                }
+                if (has_vert_colors) {
+                    new_colors.push_back(vertex_colors_[old_vid]);
+                }
+            }
+            triangles_[f](k) = new_vid;
+        }
+    }
+
+    vertices_ = std::move(new_vertices);
+    if (has_vert_normals) {
+        vertex_normals_ = std::move(new_normals);
+    }
+    if (has_vert_colors) {
+        vertex_colors_ = std::move(new_colors);
+    }
+    return *this;
+}
+
 TriangleMesh &TriangleMesh::MergeCloseVertices(double eps) {
     const int64_t old_vertex_count = static_cast<int64_t>(vertices_.size());
     KDTreeFlann kdtree(*this);

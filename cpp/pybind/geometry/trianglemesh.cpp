@@ -94,6 +94,15 @@ void pybind_trianglemesh_definitions(py::module &m) {
                  "successively deleting  triangles with the smallest surface "
                  "area adjacent to the non-manifold edge until the number of "
                  "adjacent triangles to the edge is `<= 2`.")
+            .def("repair_non_manifold_edges",
+                 &TriangleMesh::RepairNonManifoldEdges,
+                 "Function that repairs all non-manifold edges "
+                 "non-destructively by splitting vertices along non-manifold "
+                 "seams without deleting faces. Uses Union-Find over "
+                 "face-corners to weld corners only across manifold edges "
+                 "(shared by exactly 2 triangles), duplicating seam vertices "
+                 "(and splitting pinch vertices) while preserving 100% of "
+                 "triangles without punching holes.")
             .def("merge_close_vertices", &TriangleMesh::MergeCloseVertices,
                  "Function that will merge close by vertices to a single one. "
                  "The vertex position, "

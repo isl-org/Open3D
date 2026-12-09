@@ -163,6 +163,17 @@ public:
     /// `<= 2`.
     TriangleMesh &RemoveNonManifoldEdges();
 
+    /// \brief Function that repairs all non-manifold edges non-destructively
+    /// by splitting vertices along non-manifold seams without deleting faces.
+    ///
+    /// Treats each face-corner `(face, local_idx)` as a separate vertex and
+    /// merges corners using Union-Find only across manifold edges (edges shared
+    /// by exactly 2 triangles). Corners on non-manifold edges (`> 2` triangles)
+    /// are left unwelded, duplicating only the seam vertices (and splitting
+    /// pinch/bowtie vertices) while preserving 100% of triangles and avoiding
+    /// geometric holes. Vertex normals and colors are copied to split vertices.
+    TriangleMesh &RepairNonManifoldEdges();
+
     /// \brief Function that will merge close by vertices to a single one.
     /// The vertex position, normal and color will be the average of the
     /// vertices.
