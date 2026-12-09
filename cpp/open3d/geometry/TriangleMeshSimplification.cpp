@@ -55,7 +55,13 @@ public:
         return q;
     }
 
-    bool IsInvertible() const { return std::fabs(A_.determinant()) > 1e-4; }
+    bool IsInvertible() const {
+        const double scale = A_.trace() / 3.0;
+        if (scale <= 1e-18) {
+            return false;
+        }
+        return std::fabs(A_.determinant()) > 1e-9 * scale * scale * scale;
+    }
 
     Eigen::Vector3d Minimum() const { return -A_.ldlt().solve(b_); }
 
@@ -251,14 +257,17 @@ std::shared_ptr<TriangleMesh> TriangleMesh::SimplifyVertexClustering(
 
 std::shared_ptr<TriangleMesh> TriangleMesh::SimplifyQuadricDecimation(
         int target_number_of_triangles,
-        double maximum_error = std::numeric_limits<double>::infinity(),
-        double boundary_weight = 1.0) const {
+        double maximum_error,
+        double boundary_weight,
+        double lambda_edge_length,
+        double lambda_skinny) const {
     if (HasTriangleUvs()) {
         utility::LogWarning(
                 "[SimplifyQuadricDecimation] This mesh contains triangle uvs "
                 "that are not handled in this function");
     }
-    typedef std::tuple<double, int, int> CostEdge;
+    typedef std::tuple<double, int, int, int, int> CostEdge;
+    const bool use_reg = (lambda_edge_length > 0.0 || lambda_skinny > 0.0);
 
     auto mesh = std::make_shared<TriangleMesh>();
     mesh->vertices_ = vertices_;
@@ -268,6 +277,7 @@ std::shared_ptr<TriangleMesh> TriangleMesh::SimplifyQuadricDecimation(
 
     std::vector<bool> vertices_deleted(vertices_.size(), false);
     std::vector<bool> triangles_deleted(triangles_.size(), false);
+    std::vector<int> vert_version(vertices_.size(), 0);
 
     // Map vertices to triangles and compute triangle planes and areas
     std::vector<std::unordered_set<int>> vert_to_triangles(vertices_.size());
@@ -284,16 +294,29 @@ std::shared_ptr<TriangleMesh> TriangleMesh::SimplifyQuadricDecimation(
         triangle_areas[tidx] = GetTriangleArea(tidx);
     }
 
-    // Compute the error metric per vertex
+    // Compute the error metric per vertex.
+    // When edge-length/skinny regularization is enabled, use unweighted
+    // unit-normal plane quadrics (units: length^2) so QEM error is on the same
+    // scale as edge_len^2 (matching cumesh). Otherwise preserve legacy
+    // area-weighted quadrics for backward compatibility.
     std::vector<Quadric> Qs(vertices_.size());
     for (size_t vidx = 0; vidx < vertices_.size(); ++vidx) {
         for (int tidx : vert_to_triangles[vidx]) {
-            Qs[vidx] += Quadric(triangle_planes[tidx], triangle_areas[tidx]);
+            const double w = use_reg ? 1.0 : triangle_areas[tidx];
+            Qs[vidx] += Quadric(triangle_planes[tidx], w);
         }
     }
 
-    // For boundary edges add perpendicular plane quadric
+    // Track boundary vertices and add perpendicular plane quadric on boundary
+    // edges.
     auto edge_triangle_count = GetEdgeToTrianglesMap();
+    std::vector<bool> vertex_is_boundary(vertices_.size(), false);
+    for (const auto& kv : edge_triangle_count) {
+        if (kv.second.size() == 1u) {
+            vertex_is_boundary[kv.first(0)] = true;
+            vertex_is_boundary[kv.first(1)] = true;
+        }
+    }
     auto AddPerpPlaneQuadric = [&](int vidx0, int vidx1, int vidx2,
                                    double area) {
         int min = std::min(vidx0, vidx1);
@@ -308,7 +331,8 @@ std::shared_ptr<TriangleMesh> TriangleMesh::SimplifyQuadricDecimation(
         Eigen::Vector3d vert2p = (vert2 - vert0).cross(vert2 - vert1);
         Eigen::Vector4d plane =
                 ComputeTrianglePlane(vert0, vert1, vert0 + vert2p);
-        Quadric quad(plane, area * boundary_weight);
+        const double w = (use_reg ? 1.0 : area) * boundary_weight;
+        Quadric quad(plane, w);
         Qs[vidx0] += quad;
         Qs[vidx1] += quad;
     };
@@ -333,18 +357,38 @@ std::shared_ptr<TriangleMesh> TriangleMesh::SimplifyQuadricDecimation(
             queue(CostEdgeComp);
 
     auto compute_cost_vbar = [&](Eigen::Vector2i e) {
-        const Quadric& Q0 = Qs[e(0)];
-        const Quadric& Q1 = Qs[e(1)];
+        const int e0 = e(0);
+        const int e1 = e(1);
+        const Quadric& Q0 = Qs[e0];
+        const Quadric& Q1 = Qs[e1];
         const Quadric Qbar = Q0 + Q1;
+        const Eigen::Vector3d& v0 = mesh->vertices_[e0];
+        const Eigen::Vector3d& v1 = mesh->vertices_[e1];
+        const Eigen::Vector3d vmid = 0.5 * (v0 + v1);
+        const double edge_len2 = (v1 - v0).squaredNorm();
         double cost;
         Eigen::Vector3d vbar;
-        if (Qbar.IsInvertible()) {
-            vbar = Qbar.Minimum();
+        const bool b0 = vertex_is_boundary[e0];
+        const bool b1 = vertex_is_boundary[e1];
+        if (use_reg && b0 && !b1) {
+            vbar = v0;
             cost = Qbar.Eval(vbar);
+        } else if (use_reg && !b0 && b1) {
+            vbar = v1;
+            cost = Qbar.Eval(vbar);
+        } else if (Qbar.IsInvertible()) {
+            vbar = Qbar.Minimum();
+            if ((vbar - vmid).squaredNorm() <= 4.0 * edge_len2 + 1e-18) {
+                cost = Qbar.Eval(vbar);
+            } else {
+                const double cost0 = Qbar.Eval(v0);
+                const double cost1 = Qbar.Eval(v1);
+                const double costmid = Qbar.Eval(vmid);
+                cost = std::min(cost0, std::min(cost1, costmid));
+                vbar = (cost == costmid) ? vmid
+                                         : ((cost == cost0) ? v0 : v1);
+            }
         } else {
-            const Eigen::Vector3d& v0 = mesh->vertices_[e(0)];
-            const Eigen::Vector3d& v1 = mesh->vertices_[e(1)];
-            const Eigen::Vector3d vmid = (v0 + v1) / 2;
             const double cost0 = Qbar.Eval(v0);
             const double cost1 = Qbar.Eval(v1);
             const double costmid = Qbar.Eval(vmid);
@@ -355,6 +399,53 @@ std::shared_ptr<TriangleMesh> TriangleMesh::SimplifyQuadricDecimation(
                 vbar = v0;
             } else {
                 vbar = v1;
+            }
+        }
+
+        if (use_reg) {
+            cost = std::max(0.0, cost);
+            cost += lambda_edge_length * edge_len2;
+            if (lambda_skinny > 0.0) {
+                double skinny_sum = 0.0;
+                int num_tri = 0;
+                constexpr double kShapeScale = 6.928203230275509;  // 4*sqrt(3)
+                for (int vidx : {e0, e1}) {
+                    const int other = (vidx == e0) ? e1 : e0;
+                    for (int tidx : vert_to_triangles[vidx]) {
+                        if (triangles_deleted[tidx]) continue;
+                        const Eigen::Vector3i& tria = mesh->triangles_[tidx];
+                        if (tria(0) == other || tria(1) == other ||
+                            tria(2) == other) {
+                            continue;
+                        }
+                        const Eigen::Vector3d na =
+                                (tria(0) == vidx) ? vbar
+                                                  : mesh->vertices_[tria(0)];
+                        const Eigen::Vector3d nb =
+                                (tria(1) == vidx) ? vbar
+                                                  : mesh->vertices_[tria(1)];
+                        const Eigen::Vector3d nc =
+                                (tria(2) == vidx) ? vbar
+                                                  : mesh->vertices_[tria(2)];
+                        const Eigen::Vector3d ne1 = nb - na;
+                        const Eigen::Vector3d ne2 = nc - na;
+                        const Eigen::Vector3d ne0 = nc - nb;
+                        const double new_area = 0.5 * ne1.cross(ne2).norm();
+                        const double denom = ne0.squaredNorm() +
+                                             ne1.squaredNorm() +
+                                             ne2.squaredNorm();
+                        const double shape_metric =
+                                (denom > 1e-18)
+                                        ? (kShapeScale * new_area / denom)
+                                        : 0.0;
+                        skinny_sum +=
+                                1.0 - std::min(1.0, std::max(0.0, shape_metric));
+                        num_tri++;
+                    }
+                }
+                if (num_tri > 0) {
+                    cost += lambda_skinny * (skinny_sum / num_tri) * edge_len2;
+                }
             }
         }
         return std::make_pair(cost, vbar);
@@ -369,7 +460,8 @@ std::shared_ptr<TriangleMesh> TriangleMesh::SimplifyQuadricDecimation(
         if (update || added_edges.count(edge) == 0) {
             const auto cost = compute_cost_vbar(edge).first;
             added_edges.insert(edge);
-            queue.push(CostEdge(cost, min, max));
+            queue.push(CostEdge(cost, min, max, vert_version[min],
+                                vert_version[max]));
         }
     };
 
@@ -388,21 +480,32 @@ std::shared_ptr<TriangleMesh> TriangleMesh::SimplifyQuadricDecimation(
     while (n_triangles > target_number_of_triangles && !queue.empty()) {
         // retrieve edge from queue
         double cost;
-        int vidx0, vidx1;
-        std::tie(cost, vidx0, vidx1) = queue.top();
+        int vidx0, vidx1, ver0, ver1;
+        std::tie(cost, vidx0, vidx1, ver0, ver1) = queue.top();
         queue.pop();
 
         if (cost > maximum_error) {
             break;
         }
 
-        // test if the edge has been updated (reinserted into queue)
+        if (vertices_deleted[vidx0] || vertices_deleted[vidx1] ||
+            ver0 != vert_version[vidx0] || ver1 != vert_version[vidx1]) {
+            continue;
+        }
+
+        // compute current vbar (and verify cost for non-versioned 2-ring
+        // skinny changes)
         Eigen::Vector2i edge(vidx0, vidx1);
         const auto cost_vbar = compute_cost_vbar(edge);
         const Eigen::Vector3d vbar = cost_vbar.second;
-        bool valid = !vertices_deleted[vidx0] && !vertices_deleted[vidx1] &&
-                     cost == cost_vbar.first;
-        if (!valid) {
+        if (!use_reg && cost != cost_vbar.first) {
+            continue;
+        }
+        if (use_reg && cost_vbar.first > cost * 1.05 + 1e-12) {
+            if (cost_vbar.first <= maximum_error) {
+                queue.push(CostEdge(cost_vbar.first, vidx0, vidx1,
+                                    vert_version[vidx0], vert_version[vidx1]));
+            }
             continue;
         }
 
@@ -497,6 +600,9 @@ std::shared_ptr<TriangleMesh> TriangleMesh::SimplifyQuadricDecimation(
         // update vertex vidx0 to vbar
         mesh->vertices_[vidx0] = vbar;
         Qs[vidx0] += Qs[vidx1];
+        vertex_is_boundary[vidx0] =
+                vertex_is_boundary[vidx0] || vertex_is_boundary[vidx1];
+        vert_version[vidx0]++;
         if (has_vert_normal) {
             mesh->vertex_normals_[vidx0] = 0.5 * (mesh->vertex_normals_[vidx0] +
                                                   mesh->vertex_normals_[vidx1]);

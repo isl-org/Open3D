@@ -440,10 +440,16 @@ public:
     /// to be merged
     /// \param boundary_weight a weight applied to edge vertices used to
     /// preserve boundaries
+    /// \param lambda_edge_length optional edge-length regularization weight
+    /// (e.g. 1e-2) to prevent long spanning edges in planar regions
+    /// \param lambda_skinny optional triangle-shape penalty weight
+    /// (e.g. 1e-3) to penalize sliver triangles during decimation
     std::shared_ptr<TriangleMesh> SimplifyQuadricDecimation(
             int target_number_of_triangles,
-            double maximum_error,
-            double boundary_weight) const;
+            double maximum_error = std::numeric_limits<double>::infinity(),
+            double boundary_weight = 1.0,
+            double lambda_edge_length = 0.0,
+            double lambda_skinny = 0.0) const;
 
     /// Function to select points from \p input TriangleMesh into
     /// output TriangleMesh

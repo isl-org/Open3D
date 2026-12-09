@@ -274,7 +274,9 @@ Related to Taubin, *Curve and Surface Smoothing Without Shrinkage*, 1995.
                  "Decimation by Garland and Heckbert",
                  "target_number_of_triangles"_a,
                  "maximum_error"_a = std::numeric_limits<double>::infinity(),
-                 "boundary_weight"_a = 1.0)
+                 "boundary_weight"_a = 1.0,
+                 "lambda_edge_length"_a = 0.0,
+                 "lambda_skinny"_a = 0.0)
             .def("compute_convex_hull", &TriangleMesh::ComputeConvexHull,
                  "Computes the convex hull of the triangle mesh.")
             .def("cluster_connected_triangles",
