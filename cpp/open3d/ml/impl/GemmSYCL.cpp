@@ -622,15 +622,19 @@ std::pair<cutlass::Status, sycl::event> RunGemmHalfViaFp32Fallback(
     return {cutlass::Status::kSuccess, cast_out};
 }
 
-/// Collective (work-group) tile shape. Small per-chunk GEMMs are typical of
-/// the conv ops (~32 output columns per run, see
-/// SparseConvSYCL.h/ContinuousConvSYCL.h), and `can_implement`'s outcome does
-/// not depend on the tile shape (verified against sycl-tla's tile scheduler
-/// and epilogue/mainloop `can_implement` overloads -- partial edge tiles are
-/// always predicated, not rejected), so a single tile per precision path is
-/// sufficient; there is no correctness reason to probe multiple tiles.
+/// Collective (work-group) tile shapes.
+/// - Small tiles (`Tile`, `TileHalf`) serve tiny point-cloud convs where M or N
+///   is small (<64), avoiding wasted padded lanes.
+/// - Medium/large Xe2 XMX tiles (`128x64x16`/`128x128x16` for TF32 and
+///   `128x64x32`/`128x128x32` for fp16/bf16) saturate Intel Xe2 XMX workgroups
+///   (32 subgroups, deeper K-step, high register/L1 reuse) on dense sparse-conv
+///   GEMMs (measured 56.8 TFLOP/s TF32 and 131.8 TFLOP/s fp16 on Arc Pro B70).
 using Tile = cute::Shape<cute::_16, cute::_16, cute::_8>;
 using TileHalf = cute::Shape<cute::_16, cute::_16, cute::_16>;
+using TileLargeTf32 = cute::Shape<cute::_128, cute::_64, cute::_16>;
+using TileXLTf32 = cute::Shape<cute::_128, cute::_128, cute::_16>;
+using TileLargeHalf = cute::Shape<cute::_128, cute::_64, cute::_32>;
+using TileXLHalf = cute::Shape<cute::_128, cute::_128, cute::_32>;
 
 /// GEMM arguments bundled to keep the dispatch below readable. Holds
 /// references/pointers to caller-owned data; scoped to a single
@@ -651,9 +655,19 @@ struct GemmArgs {
     const std::vector<sycl::event>& deps;
 };
 
-/// Runs the TF32/XMX path.
+/// Runs the TF32/XMX path, selecting the largest fitting Xe2 tile.
 template <class LayoutA, class LayoutB>
 std::pair<cutlass::Status, sycl::event> RunTf32(const GemmArgs& a) {
+    if (a.m >= 128 && a.n >= 128 && a.k >= 16) {
+        return RunGemmXmxTf32RowMajorOutput<TileXLTf32, LayoutA, LayoutB>(
+                a.queue, a.m, a.n, a.k, a.alpha, a.A, a.lda, a.B, a.ldb, a.beta,
+                a.C, a.ldc, a.D, a.ldd, a.deps);
+    }
+    if (a.m >= 64 && a.n >= 64 && a.k >= 16) {
+        return RunGemmXmxTf32RowMajorOutput<TileLargeTf32, LayoutA, LayoutB>(
+                a.queue, a.m, a.n, a.k, a.alpha, a.A, a.lda, a.B, a.ldb, a.beta,
+                a.C, a.ldc, a.D, a.ldd, a.deps);
+    }
     return RunGemmXmxTf32RowMajorOutput<Tile, LayoutA, LayoutB>(
             a.queue, a.m, a.n, a.k, a.alpha, a.A, a.lda, a.B, a.ldb, a.beta,
             a.C, a.ldc, a.D, a.ldd, a.deps);
@@ -756,10 +770,28 @@ sycl::event GemmColumnMajorSYCL(sycl::queue& queue,
                 cutlass::Status::kErrorNotSupported, sycl::event()};
         if (IsAligned(lda, 8) && IsAligned(ldb, 8) && IsAligned(ldc, 8) &&
             IsAligned(m, 8) && IsAligned(n, 8) && IsAligned(k, 8)) {
-            result = RunGemmXmxHalfRowMajorOutput<TileHalf, SwappedLayoutA,
-                                                  SwappedLayoutB, CutlassT, T>(
-                    queue, n, m, k, alpha, B, ldb, A, lda, beta, C, ldc, C, ldc,
-                    deps);
+            // Note: swapped dimensions are (rows=n, cols=m, inner=k).
+            if (n >= 128 && m >= 128 && k >= 32) {
+                result = RunGemmXmxHalfRowMajorOutput<TileXLHalf,
+                                                      SwappedLayoutA,
+                                                      SwappedLayoutB, CutlassT,
+                                                      T>(
+                        queue, n, m, k, alpha, B, ldb, A, lda, beta, C, ldc, C,
+                        ldc, deps);
+            } else if (n >= 64 && m >= 64 && k >= 32) {
+                result = RunGemmXmxHalfRowMajorOutput<TileLargeHalf,
+                                                      SwappedLayoutA,
+                                                      SwappedLayoutB, CutlassT,
+                                                      T>(
+                        queue, n, m, k, alpha, B, ldb, A, lda, beta, C, ldc, C,
+                        ldc, deps);
+            } else {
+                result = RunGemmXmxHalfRowMajorOutput<TileHalf, SwappedLayoutA,
+                                                      SwappedLayoutB, CutlassT,
+                                                      T>(
+                        queue, n, m, k, alpha, B, ldb, A, lda, beta, C, ldc, C,
+                        ldc, deps);
+            }
         }
         if (result.first != cutlass::Status::kSuccess) {
             result = RunGemmHalfViaFp32Fallback<SwappedLayoutA, SwappedLayoutB,

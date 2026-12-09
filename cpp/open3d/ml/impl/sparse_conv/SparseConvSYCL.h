@@ -99,10 +99,15 @@ void SparseConvComputeFeaturesSYCL(sycl::queue& queue,
 
     size_t num_cols_per_run =
             std::min(mem_columns.second / bytes_per_column, size_t(num_out));
+    // Round down to a multiple of 8 when possible so full chunks satisfy
+    // GemmSYCL's 128-bit XMX alignment requirements (4 elements for fp32/tf32,
+    // 8 elements for fp16/bf16). Only a final tail of <8 columns falls back.
+    if (num_cols_per_run >= 8) {
+        num_cols_per_run &= ~size_t(7);
+    }
 
     TFeat* columns = (TFeat*)mem_columns.first;
 
-    size_t num_runs = DivUp(num_out, num_cols_per_run);
     // Each chunk's GEMM reads the `columns` buffer that chunk's FillColumn
     // just wrote, so it depends on that specific FillColumn event (via
     // GemmColumnMajorSYCL's ext_oneapi_submit_barrier, see GemmSYCL.h)
@@ -111,11 +116,16 @@ void SparseConvComputeFeaturesSYCL(sycl::queue& queue,
     // which reuses the same `columns` scratch buffer -- must explicitly
     // depend on the previous chunk's GEMM event.
     sycl::event prev_gemm_event;
-    for (size_t run_i = 0; run_i < num_runs; ++run_i) {
-        const TIndex begin_idx = TIndex(run_i * num_cols_per_run);
-        const TIndex end_idx = TIndex(
-                std::min(size_t(num_out), (run_i + 1) * num_cols_per_run));
-        const size_t num_cols_this_run = end_idx - begin_idx;
+    size_t begin = 0;
+    size_t run_i = 0;
+    while (begin < size_t(num_out)) {
+        const size_t remaining = size_t(num_out) - begin;
+        size_t num_cols_this_run = std::min(num_cols_per_run, remaining);
+        if (num_cols_this_run > 8 && (num_cols_this_run & 7) != 0) {
+            num_cols_this_run &= ~size_t(7);
+        }
+        const TIndex begin_idx = TIndex(begin);
+        const TIndex end_idx = TIndex(begin + num_cols_this_run);
 
         sycl::event fill_column_event = FillColumnSYCL<TFeat, TIndex,
                                                        TKernelIndex>(
@@ -136,7 +146,7 @@ void SparseConvComputeFeaturesSYCL(sycl::queue& queue,
         const TFeat* const B = columns;
         const int ldb = k;
         const float beta = 1;
-        TOut* C = out_features + run_i * num_cols_per_run * out_channels;
+        TOut* C = out_features + begin * out_channels;
         const int ldc = m;
 
         prev_gemm_event =
@@ -144,6 +154,8 @@ void SparseConvComputeFeaturesSYCL(sycl::queue& queue,
                                     cutlass::layout::ColumnMajor, TFeat>(
                         queue, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc,
                         allow_tf32, {fill_column_event});
+        begin += num_cols_this_run;
+        ++run_i;
     }
 }
 

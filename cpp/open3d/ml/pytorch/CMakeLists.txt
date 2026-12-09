@@ -198,6 +198,12 @@ if (BUILD_SYCL_MODULE)
         ../impl/continuous_conv/ContinuousConvSYCLKernels.cpp
         ../impl/sparse_conv/SparseConvSYCLKernels.cpp
     )
+    # Prevent host glibc _FORTIFY_SOURCE from lowering memcpy inside SYCL
+    # device kernels (e.g. cutlass::bfloat16_t bitcasts) to __memcpy_chk.
+    set_property(
+        SOURCE ../impl/GemmSYCL.cpp
+        APPEND PROPERTY COMPILE_OPTIONS "-U_FORTIFY_SOURCE"
+    )
 
     target_link_libraries(open3d_torch_ops PRIVATE
         Open3D::3rdparty_sycl_tla
