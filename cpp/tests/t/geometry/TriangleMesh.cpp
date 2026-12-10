@@ -1817,5 +1817,132 @@ TEST(TriangleMesh, FillHolesDoesNotAliasInputBuffers) {
     EXPECT_GE(filled.GetTriangleIndices().Min({0, 1}).Item<int64_t>(), 0);
 }
 
+TEST_P(TriangleMeshPermuteDevices, RemoveDuplicatedTriangles) {
+    core::Device device = GetParam();
+    core::Tensor verts(
+            std::vector<float>{0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0}, {4, 3},
+            core::Float32, device);
+    core::Tensor tris(
+            std::vector<int32_t>{0, 1, 2, 1, 2, 0, 0, 0, 1, 1, 3, 2}, {4, 3},
+            core::Int32, device);
+    t::geometry::TriangleMesh mesh(verts, tris);
+    mesh.RemoveDuplicatedTriangles();
+    EXPECT_EQ(mesh.GetTriangleIndices().GetLength(), 2);
+}
+
+TEST_P(TriangleMeshPermuteDevices, RepairNonManifoldEdges) {
+    core::Device device = GetParam();
+    core::Tensor verts(
+            std::vector<float>{0, 0, 0, 1, 0, 0, 0, 1, 0, 0, -1, 0, 0, 0, 1},
+            {5, 3}, core::Float32, device);
+    // Edge (0,1) is shared by 3 faces -> non-manifold
+    core::Tensor tris(std::vector<int32_t>{0, 1, 2, 1, 0, 3, 0, 1, 4}, {3, 3},
+                      core::Int32, device);
+    t::geometry::TriangleMesh mesh(verts, tris);
+    mesh.SetVertexColors(core::Tensor::Ones({5, 3}, core::Float32, device));
+    mesh.RepairNonManifoldEdges();
+    EXPECT_EQ(mesh.GetTriangleIndices().GetLength(), 3);
+    EXPECT_EQ(mesh.GetNonManifoldEdges().GetLength(), 0);
+    EXPECT_EQ(mesh.GetVertexColors().GetLength(),
+              mesh.GetVertexPositions().GetLength());
+}
+
+TEST_P(TriangleMeshPermuteDevices, RemoveSmallConnectedComponents) {
+    core::Device device = GetParam();
+    auto big = t::geometry::TriangleMesh::CreateBox(1.0, 1.0, 1.0,
+                                                    core::Float32, core::Int32,
+                                                    device);
+    auto small = t::geometry::TriangleMesh::CreateBox(0.001, 0.001, 0.001,
+                                                      core::Float32,
+                                                      core::Int32, device);
+    small.Translate(core::Tensor(std::vector<float>{5, 0, 0}, {3},
+                                 core::Float32, device));
+
+    core::Tensor v = big.GetVertexPositions().Append(small.GetVertexPositions(),
+                                                     0);
+    int32_t v_off = static_cast<int32_t>(big.GetVertexPositions().GetLength());
+    core::Tensor t = big.GetTriangleIndices().Append(
+            small.GetTriangleIndices() + v_off, 0);
+    t::geometry::TriangleMesh mesh(v, t);
+    mesh.RemoveSmallConnectedComponents(1e-3, 0, true);
+    EXPECT_EQ(mesh.GetTriangleIndices().GetLength(),
+              big.GetTriangleIndices().GetLength());
+
+    // Largest-component fallback when all components fall below threshold
+    mesh.RemoveSmallConnectedComponents(1e9, 0, true);
+    EXPECT_EQ(mesh.GetTriangleIndices().GetLength(),
+              big.GetTriangleIndices().GetLength());
+}
+
+TEST_P(TriangleMeshPermuteDevices, SimplifyQuadricDecimationNative) {
+    core::Device device = GetParam();
+    auto sphere = t::geometry::TriangleMesh::CreateSphere(
+            1.0, 12, core::Float32, core::Int32, device);
+    const int64_t orig_f = sphere.GetTriangleIndices().GetLength();
+    auto s1 = sphere.SimplifyQuadricDecimation(orig_f / 4);
+    EXPECT_LT(s1.GetTriangleIndices().GetLength(), orig_f);
+    EXPECT_GT(s1.GetTriangleIndices().GetLength(), 0);
+
+    auto s2 = sphere.SimplifyQuadricDecimation(0.5);
+    EXPECT_LT(s2.GetTriangleIndices().GetLength(), orig_f);
+    EXPECT_GT(s2.GetTriangleIndices().GetLength(), 0);
+}
+
+TEST_P(TriangleMeshPermuteDevices, OrientTriangles) {
+    core::Device device = GetParam();
+    auto box = t::geometry::TriangleMesh::CreateBox(1.0, 1.0, 1.0,
+                                                    core::Float32, core::Int32,
+                                                    device);
+    core::Tensor tris = box.GetTriangleIndices().Clone();
+    // Flip first face
+    auto t_cpu = tris.To(core::Device()).Contiguous();
+    int32_t* tp = t_cpu.GetDataPtr<int32_t>();
+    std::swap(tp[1], tp[2]);
+    t::geometry::TriangleMesh flipped(box.GetVertexPositions(),
+                                      t_cpu.To(device));
+    flipped.OrientTriangles();
+    flipped.ComputeTriangleNormals();
+    auto fn = flipped.GetTriangleNormals().To(core::Device()).Contiguous();
+    auto vp = flipped.GetVertexPositions().To(core::Device()).Contiguous();
+    auto ft = flipped.GetTriangleIndices().To(core::Device()).Contiguous();
+    // Box center is (0.5, 0.5, 0.5); outward normals should have positive dot
+    // with (centroid - center).
+    const float* fnp = fn.GetDataPtr<float>();
+    const float* vpp = vp.GetDataPtr<float>();
+    const int32_t* ftp = ft.GetDataPtr<int32_t>();
+    for (int64_t f = 0; f < ft.GetLength(); ++f) {
+        float cx = (vpp[3 * ftp[3 * f]] + vpp[3 * ftp[3 * f + 1]] +
+                    vpp[3 * ftp[3 * f + 2]]) /
+                           3.0f -
+                   0.5f;
+        float cy = (vpp[3 * ftp[3 * f] + 1] + vpp[3 * ftp[3 * f + 1] + 1] +
+                    vpp[3 * ftp[3 * f + 2] + 1]) /
+                           3.0f -
+                   0.5f;
+        float cz = (vpp[3 * ftp[3 * f] + 2] + vpp[3 * ftp[3 * f + 1] + 2] +
+                    vpp[3 * ftp[3 * f + 2] + 2]) /
+                           3.0f -
+                   0.5f;
+        EXPECT_GT(fnp[3 * f] * cx + fnp[3 * f + 1] * cy + fnp[3 * f + 2] * cz,
+                  0.0f);
+    }
+}
+
+TEST_P(TriangleMeshPermuteDevices, ComputeChartsAndUVAtlas) {
+    core::Device device = GetParam();
+    auto sphere = t::geometry::TriangleMesh::CreateSphere(
+            1.0, 10, core::Float32, core::Int32, device);
+    int num_charts = sphere.ComputeCharts();
+    EXPECT_GT(num_charts, 0);
+    EXPECT_TRUE(sphere.HasTriangleAttr("chart_ids"));
+    EXPECT_EQ(sphere.GetTriangleAttr("chart_ids").GetDtype(), core::Int32);
+    EXPECT_EQ(sphere.GetTriangleAttr("chart_ids").GetLength(),
+              sphere.GetTriangleIndices().GetLength());
+
+    auto res = sphere.ComputeUVAtlas(256, 1.0f, 1.0f / 6.0f, 4, 0);
+    EXPECT_GT(std::get<1>(res), 0);
+    EXPECT_TRUE(sphere.HasTriangleAttr("texture_uvs"));
+}
+
 }  // namespace tests
 }  // namespace open3d

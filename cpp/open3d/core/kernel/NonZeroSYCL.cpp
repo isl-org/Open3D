@@ -23,13 +23,17 @@ Tensor NonZeroSYCL(const Tensor& src) {
     TensorIterator src_iter(src);
     const int64_t num_elements = src.NumElements();
     auto device = src.GetDevice();
+    if (num_elements == 0) {
+        return Tensor({src.NumDims(), 0}, Int64, device);
+    }
     auto queue = sy::GetQueue(device);
     OPEN3D_ASSERT(src.GetDataPtr() != nullptr, "Internal error.");
     Tensor indices = Tensor::Arange(0, num_elements, 1, core::Int64, device);
     Tensor non_zero_indices(SizeVector({num_elements}), Int64, device);
     int64_t* non_zero_indices_ptr = non_zero_indices.GetDataPtr<int64_t>();
     int64_t* indices_ptr = indices.GetDataPtr<int64_t>();
-    size_t num_non_zeros;
+    size_t num_non_zeros = 0;
+    queue.ext_oneapi_submit_barrier();
     DISPATCH_DTYPE_TO_TEMPLATE_WITH_BOOL(src.GetDtype(), [&]() {
         auto it =
                 std::copy_if(oneapi::dpl::execution::make_device_policy(queue),
@@ -55,6 +59,9 @@ Tensor NonZeroSYCL(const Tensor& src) {
     for (auto k = 0; k < num_dims; ++k) shape_vec[k] = shape[k];
     Tensor result({num_dims, static_cast<int64_t>(num_non_zeros)}, Int64,
                   device);
+    if (num_non_zeros == 0) {
+        return result;
+    }
     int64_t* result_ptr = result.GetDataPtr<int64_t>();
 
     queue.parallel_for(num_non_zeros, [=](int64_t i) {

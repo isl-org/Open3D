@@ -19,51 +19,80 @@ namespace core {
 namespace kernel {
 
 Tensor NonZeroCPU(const Tensor& src) {
-    // Get flattened non-zero indices.
+    // Get flattened non-zero indices via parallel two-pass TBB scan/scatter.
     TensorIterator src_iter(src);
     const int64_t num_elements = src.NumElements();
-    std::vector<int64_t> indices(static_cast<size_t>(num_elements));
-    std::iota(std::begin(indices), std::end(indices), 0);
-    std::vector<int64_t> non_zero_indices(num_elements);
+    const int64_t num_dims = src.NumDims();
+    if (num_elements == 0) {
+        return Tensor({num_dims, 0}, core::Int64, src.GetDevice());
+    }
     OPEN3D_ASSERT(src.GetDataPtr() != nullptr, "Internal error.");
+
+    constexpr int64_t kChunkSize = 4096;
+    const int64_t num_chunks = (num_elements + kChunkSize - 1) / kChunkSize;
+    std::vector<int64_t> chunk_counts(static_cast<size_t>(num_chunks), 0);
+
     DISPATCH_DTYPE_TO_TEMPLATE_WITH_BOOL(src.GetDtype(), [&]() {
-        auto it = std::copy_if(
-                indices.begin(), indices.end(), non_zero_indices.begin(),
-                [&src_iter](int64_t index) {
-                    const void* src_ptr = src_iter.GetPtr(index);
-                    return static_cast<float>(
-                                   *static_cast<const scalar_t*>(src_ptr)) != 0;
+        tbb::parallel_for(
+                tbb::blocked_range<int64_t>(0, num_chunks, 1),
+                [&](const tbb::blocked_range<int64_t>& range) {
+                    for (int64_t c = range.begin(); c < range.end(); ++c) {
+                        const int64_t begin = c * kChunkSize;
+                        const int64_t end =
+                                std::min(begin + kChunkSize, num_elements);
+                        int64_t count = 0;
+                        for (int64_t idx = begin; idx < end; ++idx) {
+                            const void* src_ptr = src_iter.GetPtr(idx);
+                            if (*static_cast<const scalar_t*>(src_ptr) !=
+                                scalar_t(0)) {
+                                ++count;
+                            }
+                        }
+                        chunk_counts[static_cast<size_t>(c)] = count;
+                    }
                 });
-        non_zero_indices.resize(std::distance(non_zero_indices.begin(), it));
     });
 
-    // Transform flattened indices to indices in each dimension.
+    std::vector<int64_t> chunk_offsets(static_cast<size_t>(num_chunks), 0);
+    int64_t num_non_zeros = 0;
+    for (int64_t c = 0; c < num_chunks; ++c) {
+        chunk_offsets[static_cast<size_t>(c)] = num_non_zeros;
+        num_non_zeros += chunk_counts[static_cast<size_t>(c)];
+    }
+
     SizeVector shape = src.GetShape();
-    const int64_t num_dims = src.NumDims();
-    const size_t num_non_zeros = non_zero_indices.size();
+    Tensor result({num_dims, num_non_zeros}, core::Int64, src.GetDevice());
+    if (num_non_zeros == 0) {
+        return result;
+    }
+    int64_t* result_ptr = result.GetDataPtr<int64_t>();
 
-    SizeVector result_shape{num_dims, static_cast<int64_t>(num_non_zeros)};
-    Tensor result(result_shape, core::Int64, src.GetDevice());
-    TensorIterator result_iter(result);
-
-    std::vector<std::vector<int64_t>> non_zero_indices_by_dimensions(
-            num_dims, std::vector<int64_t>(num_non_zeros, 0));
-    tbb::parallel_for(
-            tbb::blocked_range<int64_t>(0, num_non_zeros,
-                                        utility::DefaultGrainSizeTBB()),
-            [&](const tbb::blocked_range<int64_t>& range) {
-                for (int64_t i = range.begin(); i < range.end(); i++) {
-                    int64_t non_zero_index = non_zero_indices[i];
-                    for (int64_t dim = num_dims - 1; dim >= 0; dim--) {
-                        void* result_ptr =
-                                result_iter.GetPtr(dim * num_non_zeros + i);
-                        OPEN3D_ASSERT(result_ptr != nullptr, "Internal error.");
-                        *static_cast<int64_t*>(result_ptr) =
-                                non_zero_index % shape[dim];
-                        non_zero_index = non_zero_index / shape[dim];
+    DISPATCH_DTYPE_TO_TEMPLATE_WITH_BOOL(src.GetDtype(), [&]() {
+        tbb::parallel_for(
+                tbb::blocked_range<int64_t>(0, num_chunks, 1),
+                [&](const tbb::blocked_range<int64_t>& range) {
+                    for (int64_t c = range.begin(); c < range.end(); ++c) {
+                        const int64_t begin = c * kChunkSize;
+                        const int64_t end =
+                                std::min(begin + kChunkSize, num_elements);
+                        int64_t out_idx = chunk_offsets[static_cast<size_t>(c)];
+                        for (int64_t idx = begin; idx < end; ++idx) {
+                            const void* src_ptr = src_iter.GetPtr(idx);
+                            if (*static_cast<const scalar_t*>(src_ptr) !=
+                                scalar_t(0)) {
+                                int64_t rem = idx;
+                                for (int64_t dim = num_dims - 1; dim >= 0;
+                                     --dim) {
+                                    result_ptr[dim * num_non_zeros + out_idx] =
+                                            rem % shape[dim];
+                                    rem /= shape[dim];
+                                }
+                                ++out_idx;
+                            }
+                        }
                     }
-                }
-            });
+                });
+    });
 
     return result;
 }

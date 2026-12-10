@@ -132,7 +132,23 @@ public:
 
     /// \brief Function to compute vertex normals, usually called before
     /// rendering.
-    TriangleMesh &ComputeVertexNormals(bool normalized = true);
+    ///
+    /// When `crease_angle_deg` is in `(0, 180)`, vertices are split along
+    /// sharp edges whose adjacent triangle dihedral angle exceeds
+    /// `crease_angle_deg` degrees (i.e. `dot(n_a, n_b) < cos(crease_angle)`).
+    /// Face-corners are grouped via Union-Find across manifold edges satisfying
+    /// the angle threshold, vertices with multiple smooth fans are duplicated
+    /// (preserving `vertices_` and `vertex_colors_`; per-corner `triangle_uvs_`
+    /// remains valid), and per-cluster vertex normals are computed with
+    /// interior-angle weighting (Thürmer & Wüthrich 1998).
+    ///
+    /// \param normalized If true, normalizes vertex and triangle normals to
+    /// unit length.
+    /// \param crease_angle_deg Maximum dihedral angle in degrees for smooth
+    /// normal averaging. Default `180.0` (or any value `<= 0` or `>= 180`)
+    /// disables splitting and preserves exact legacy area-weighted behavior.
+    TriangleMesh &ComputeVertexNormals(bool normalized = true,
+                                       double crease_angle_deg = 180.0);
 
     /// \brief Function to compute adjacency list, call before adjacency list is
     /// needed.
@@ -433,17 +449,41 @@ public:
 
     /// Function to simplify mesh using Quadric Error Metric Decimation by
     /// Garland and Heckbert.
+    ///
+    /// When `lambda_edge_length == 0` and `lambda_skinny == 0` (legacy mode),
+    /// vertex quadrics are area-weighted (`cost` has units of `length^4`).
+    /// When either `lambda_edge_length > 0` or `lambda_skinny > 0`, vertex
+    /// quadrics use unweighted unit-normal planes (`length^2` units), boundary
+    /// vertices are anchored when collapsed with interior vertices, and the
+    /// collapse cost for an edge `(v0, v1)` of length \f$l = \|v_1 - v_0\|\f$
+    /// is:
+    /// \f[
+    /// \text{cost} = Q(\bar{v})
+    ///             + \lambda_{\text{edge}} \, l^2
+    ///             + \lambda_{\text{skinny}} \, \overline{(1 - \mu)} \, l^2
+    /// \f]
+    /// where \f$\mu = \frac{4\sqrt{3}\,\text{Area}}{l_0^2 + l_1^2 + l_2^2}
+    /// \in [0, 1]\f$ is the triangle shape metric (`1` = equilateral,
+    /// `0` = degenerate sliver) averaged over incident post-collapse triangles.
+    /// Because all three terms scale as `length^2`, `boundary_weight`,
+    /// `lambda_edge_length`, and `lambda_skinny` are dimensionless and
+    /// scale-invariant; `maximum_error` is absolute (`length^2` when
+    /// regularized, `length^4` in legacy mode).
+    ///
     /// \param target_number_of_triangles defines the number of triangles that
-    /// the simplified mesh should have. It is not guaranteed that this number
-    /// will be reached.
-    /// \param maximum_error defines the maximum error where a vertex is allowed
-    /// to be merged
-    /// \param boundary_weight a weight applied to edge vertices used to
-    /// preserve boundaries
-    /// \param lambda_edge_length optional edge-length regularization weight
-    /// (e.g. 1e-2) to prevent long spanning edges in planar regions
-    /// \param lambda_skinny optional triangle-shape penalty weight
-    /// (e.g. 1e-3) to penalize sliver triangles during decimation
+    /// the simplified mesh should have (absolute count). It is not guaranteed
+    /// that this number will be reached.
+    /// \param maximum_error defines the maximum collapse cost allowed before
+    /// stopping early (absolute; `length^2` when regularized, `length^4` in
+    /// legacy mode).
+    /// \param boundary_weight dimensionless weight applied to perpendicular
+    /// boundary-edge planes to preserve boundaries.
+    /// \param lambda_edge_length optional dimensionless, scale-invariant
+    /// edge-length regularization weight (e.g. `1e-2`) to prevent long spanning
+    /// edges in planar regions.
+    /// \param lambda_skinny optional dimensionless, scale-invariant
+    /// triangle-shape penalty weight (e.g. `1e-3`) to penalize sliver triangles
+    /// during decimation.
     std::shared_ptr<TriangleMesh> SimplifyQuadricDecimation(
             int target_number_of_triangles,
             double maximum_error = std::numeric_limits<double>::infinity(),

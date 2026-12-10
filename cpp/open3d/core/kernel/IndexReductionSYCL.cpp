@@ -21,6 +21,9 @@ template <typename scalar_t>
 class IndexAddContiguousKernel;
 
 template <typename scalar_t>
+class IndexAddContiguous1DKernel;
+
+template <typename scalar_t>
 // Launches contiguous index_add over dim0:
 //   dst[index[i], ...] += src[i, ...]
 // Contract:
@@ -45,6 +48,36 @@ void LaunchIndexAddContiguousSYCLKernel(sycl::queue& queue,
     auto round_up = [](int64_t x, int64_t m) -> int64_t {
         return ((x + m - 1) / m) * m;
     };
+
+    // 1D fast-path for narrow trailing dimensions (e.g. {F, 1}, {F, 3}, {F, 4})
+    // where a 2D launch with WG_X=256 would waste >98% of subgroup lanes.
+    if (broadcasting_elems <= 4) {
+        const int64_t total_workloads = index_length * broadcasting_elems;
+        constexpr int kWG1D = 256;
+        const int64_t global_1d = round_up(total_workloads, int64_t(kWG1D));
+        queue.submit([&](sycl::handler& cgh) {
+                 cgh.parallel_for<IndexAddContiguous1DKernel<scalar_t>>(
+                         sycl::nd_range<1>(sycl::range<1>(global_1d),
+                                           sycl::range<1>(kWG1D)),
+                         [=](sycl::nd_item<1> it) {
+                             const int64_t gid = it.get_global_id(0);
+                             if (gid >= total_workloads) {
+                                 return;
+                             }
+                             const int64_t row = gid / broadcasting_elems;
+                             const int64_t col = gid % broadcasting_elems;
+                             const int64_t dst_row = index_ptr[row];
+                             const int64_t dst_idx =
+                                     dst_row * broadcasting_elems + col;
+                             sycl::atomic_ref<scalar_t,
+                                              sycl::memory_order::relaxed,
+                                              sycl::memory_scope::device>
+                                     aref(dst_ptr[dst_idx]);
+                             aref += src_ptr[gid];
+                         });
+             }).wait_and_throw();
+        return;
+    }
 
     // 2D launch configuration:
     // - X dimension tiles columns (broadcasting_elems).

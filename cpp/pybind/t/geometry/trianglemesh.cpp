@@ -648,32 +648,34 @@ This example shows how to convert a mesh to a signed distance field (SDF) and ba
 
     triangle_mesh.def(
             "simplify_quadric_decimation",
-            &TriangleMesh::SimplifyQuadricDecimation, "target_reduction"_a,
-            "preserve_volume"_a = true,
-            R"(Function to simplify mesh using Quadric Error Metric Decimation by Garland and Heckbert.
-
-This function always uses the CPU device.
+            py::overload_cast<double, bool>(
+                    &TriangleMesh::SimplifyQuadricDecimation, py::const_),
+            "target_reduction"_a, "preserve_volume"_a = false,
+            py::call_guard<py::gil_scoped_release>(),
+            R"(Function to simplify mesh using parallel non-manifold Quadric Error Metric Decimation.
 
 Args:
     target_reduction (float): The factor of triangles to delete, i.e., setting
         this to 0.9 will return a mesh with about 10% of the original triangle
-        count. It is not guaranteed that the target reduction factor will be
-        reached.
-
-    preserve_volume (bool): If set to True this enables volume preservation
-        which reduces the error in triangle normal direction.
+        count.
+    preserve_volume (bool): Unused; retained for API compatibility.
 
 Returns:
-    Simplified TriangleMesh.
+    Simplified TriangleMesh.)");
 
-Example:
-    This shows how to simplify the Stanford Bunny mesh::
+    triangle_mesh.def(
+            "simplify_quadric_decimation",
+            py::overload_cast<int64_t, double, double, double, double, int>(
+                    &TriangleMesh::SimplifyQuadricDecimation, py::const_),
+            "target_number_of_triangles"_a,
+            "maximum_error"_a = std::numeric_limits<double>::infinity(),
+            "boundary_weight"_a = 10.0, "lambda_edge_length"_a = 1e-2,
+            "lambda_skinny"_a = 1e-3, "max_passes"_a = 64,
+            py::call_guard<py::gil_scoped_release>(),
+            R"(Function to simplify mesh using parallel non-manifold Quadric Error Metric Decimation with link-condition and edge/sliver regularization.
 
-        bunny = o3d.data.BunnyMesh()
-        mesh = o3d.t.geometry.TriangleMesh.from_legacy(o3d.io.read_triangle_mesh(bunny.path))
-        simplified = mesh.simplify_quadric_decimation(0.99)
-        o3d.visualization.draw([{'name': 'bunny', 'geometry': simplified}])
-)");
+Returns:
+    Simplified TriangleMesh.)");
 
     triangle_mesh.def(
             "boolean_union", &TriangleMesh::BooleanUnion, "mesh"_a,
@@ -1126,7 +1128,49 @@ Returns:
     triangle_mesh.def(
             "remove_unreferenced_vertices",
             &TriangleMesh::RemoveUnreferencedVertices,
+            py::call_guard<py::gil_scoped_release>(),
             R"(Removes unreferenced vertices from the mesh in-place.)");
+
+    triangle_mesh.def(
+            "remove_duplicated_triangles",
+            &TriangleMesh::RemoveDuplicatedTriangles, "area_eps"_a = 1e-14,
+            py::call_guard<py::gil_scoped_release>(),
+            R"(Removes duplicated and degenerate triangles in-place.)");
+
+    triangle_mesh.def(
+            "repair_non_manifold_edges", &TriangleMesh::RepairNonManifoldEdges,
+            py::call_guard<py::gil_scoped_release>(),
+            R"(Non-destructively splits non-manifold edges into manifold sheets in-place.)");
+
+    triangle_mesh.def(
+            "remove_small_connected_components",
+            &TriangleMesh::RemoveSmallConnectedComponents,
+            "min_area"_a = 1e-5, "min_faces"_a = 0,
+            "remove_unreferenced"_a = true,
+            py::call_guard<py::gil_scoped_release>(),
+            R"(Removes small connected components in-place, keeping the largest component if all fall below threshold.)");
+
+    triangle_mesh.def(
+            "orient_triangles",
+            [](TriangleMesh &self,
+               const std::optional<core::Tensor> &ref_face_normals)
+                    -> TriangleMesh & {
+                return self.OrientTriangles(ref_face_normals.has_value()
+                                                    ? *ref_face_normals
+                                                    : core::Tensor());
+            },
+            "ref_face_normals"_a = py::none(),
+            py::call_guard<py::gil_scoped_release>(),
+            R"(Unifies triangle winding orientations consistently across components in-place.)");
+
+    triangle_mesh.def(
+            "compute_charts", &TriangleMesh::ComputeCharts,
+            "threshold_cone_half_angle_rad"_a = M_PI / 2.0,
+            "refine_iterations"_a = 0, "global_iterations"_a = 1,
+            "smooth_strength"_a = 1.0, "area_penalty_weight"_a = 1e-3,
+            "perimeter_area_ratio_weight"_a = 1e-4,
+            py::call_guard<py::gil_scoped_release>(),
+            R"(Partitions faces into normal-cone charts and stores 'chart_ids' triangle attribute.)");
 
     triangle_mesh.def(
             "compute_triangle_areas", &TriangleMesh::ComputeTriangleAreas,

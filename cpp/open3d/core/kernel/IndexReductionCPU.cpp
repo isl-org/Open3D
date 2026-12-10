@@ -5,10 +5,16 @@
 // SPDX-License-Identifier: MIT
 // ----------------------------------------------------------------------------
 
+#include <tbb/parallel_for.h>
+
+#include <cstdint>
+#include <cstring>
+
 #include "open3d/core/Dispatch.h"
 #include "open3d/core/Indexer.h"
 #include "open3d/core/Tensor.h"
 #include "open3d/utility/Logging.h"
+#include "open3d/utility/Parallel.h"
 
 namespace open3d {
 namespace core {
@@ -48,18 +54,51 @@ void LaunchIndexReductionKernel(int64_t dim,
         element_kernel(src_ptr, dst_ptr);
     };
 
-    // TODO: check in detail
-    // No OpenMP could be faster, otherwise there would be thousands of atomics.
-    for (int64_t d = 0; d < indexer.NumWorkloads(); ++d) {
-        element_func(d);
+    const int64_t num_workloads = indexer.NumWorkloads();
+    if (num_workloads >= 4096) {
+        tbb::parallel_for(
+                tbb::blocked_range<int64_t>(0, num_workloads,
+                                            utility::DefaultGrainSizeTBB()),
+                [&](const tbb::blocked_range<int64_t>& range) {
+                    for (int64_t d = range.begin(); d < range.end(); ++d) {
+                        element_func(d);
+                    }
+                });
+    } else {
+        for (int64_t d = 0; d < num_workloads; ++d) {
+            element_func(d);
+        }
     }
 }
 
 template <typename scalar_t>
-static OPEN3D_HOST_DEVICE void CPUSumKernel(const void* src, void* dst) {
-    scalar_t* dst_s_ptr = static_cast<scalar_t*>(dst);
-    const scalar_t* src_s_ptr = static_cast<const scalar_t*>(src);
-    *dst_s_ptr += *src_s_ptr;
+static void CPUAtomicSumKernel(const void* src, void* dst) {
+    const scalar_t val = *static_cast<const scalar_t*>(src);
+    if constexpr (sizeof(scalar_t) == 4) {
+        uint32_t* dst_u = static_cast<uint32_t*>(dst);
+        uint32_t old_u = __atomic_load_n(dst_u, __ATOMIC_RELAXED);
+        uint32_t new_u;
+        do {
+            scalar_t old_v;
+            std::memcpy(&old_v, &old_u, sizeof(scalar_t));
+            scalar_t new_v = old_v + val;
+            std::memcpy(&new_u, &new_v, sizeof(scalar_t));
+        } while (!__atomic_compare_exchange_n(dst_u, &old_u, new_u, true,
+                                              __ATOMIC_RELAXED,
+                                              __ATOMIC_RELAXED));
+    } else {
+        uint64_t* dst_u = static_cast<uint64_t*>(dst);
+        uint64_t old_u = __atomic_load_n(dst_u, __ATOMIC_RELAXED);
+        uint64_t new_u;
+        do {
+            scalar_t old_v;
+            std::memcpy(&old_v, &old_u, sizeof(scalar_t));
+            scalar_t new_v = old_v + val;
+            std::memcpy(&new_u, &new_v, sizeof(scalar_t));
+        } while (!__atomic_compare_exchange_n(dst_u, &old_u, new_u, true,
+                                              __ATOMIC_RELAXED,
+                                              __ATOMIC_RELAXED));
+    }
 }
 
 void IndexAddCPU_(int64_t dim,
@@ -69,7 +108,7 @@ void IndexAddCPU_(int64_t dim,
     DISPATCH_FLOAT_DTYPE_TO_TEMPLATE(src.GetDtype(), [&]() {
         LaunchIndexReductionKernel(dim, src.GetDevice(), index, src, dst,
                                    [](const void* src, void* dst) {
-                                       CPUSumKernel<scalar_t>(src, dst);
+                                       CPUAtomicSumKernel<scalar_t>(src, dst);
                                    });
     });
 }

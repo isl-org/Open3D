@@ -64,8 +64,12 @@ void pybind_trianglemesh_definitions(py::module &m) {
                  "normalized"_a = true)
             .def("compute_vertex_normals", &TriangleMesh::ComputeVertexNormals,
                  "Function to compute vertex normals, usually called before "
-                 "rendering",
-                 "normalized"_a = true)
+                 "rendering. When crease_angle_deg is in (0, 180), splits "
+                 "vertices across edges whose dihedral angle exceeds "
+                 "crease_angle_deg degrees and computes interior-angle-"
+                 "weighted normals per smooth fan; default 180.0 disables "
+                 "splitting.",
+                 "normalized"_a = true, "crease_angle_deg"_a = 180.0)
             .def("compute_adjacency_list", &TriangleMesh::ComputeAdjacencyList,
                  "Function to compute adjacency list, call before adjacency "
                  "list is needed")
@@ -271,7 +275,15 @@ Related to Taubin, *Curve and Surface Smoothing Without Shrinkage*, 1995.
             .def("simplify_quadric_decimation",
                  &TriangleMesh::SimplifyQuadricDecimation,
                  "Function to simplify mesh using Quadric Error Metric "
-                 "Decimation by Garland and Heckbert",
+                 "Decimation by Garland and Heckbert. When "
+                 "lambda_edge_length > 0 or lambda_skinny > 0, uses unweighted "
+                 "unit-normal plane quadrics, anchors boundary vertices, and "
+                 "minimizes cost = Q(v_bar) + lambda_edge_length * l^2 + "
+                 "lambda_skinny * mean(1 - mu) * l^2, where l = ||v1 - v0|| "
+                 "and mu = 4*sqrt(3)*Area / (l0^2 + l1^2 + l2^2) in [0, 1]. "
+                 "boundary_weight, lambda_edge_length, and lambda_skinny are "
+                 "dimensionless and scale-invariant; maximum_error is absolute "
+                 "(length^2 when regularized, length^4 in legacy mode).",
                  "target_number_of_triangles"_a,
                  "maximum_error"_a = std::numeric_limits<double>::infinity(),
                  "boundary_weight"_a = 1.0,

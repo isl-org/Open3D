@@ -849,6 +849,107 @@ TEST(TriangleMesh, ComputeVertexNormals) {
     ExpectEQ(ref, tm.vertex_normals_);
 }
 
+TEST(TriangleMesh, ComputeVertexNormalsCreaseAngle) {
+    // 1. Sharp box: default call does not split; crease_angle_deg = 45 splits
+    //    8 vertices -> 24 vertices with exact axis-aligned normals and copied
+    //    vertex colors.
+    {
+        auto box_default = geometry::TriangleMesh::CreateBox(1.0, 1.0, 1.0);
+        ASSERT_EQ(box_default->vertices_.size(), 8u);
+        box_default->ComputeVertexNormals();
+        EXPECT_EQ(box_default->vertices_.size(), 8u);
+
+        auto box = geometry::TriangleMesh::CreateBox(1.0, 1.0, 1.0);
+        box->PaintUniformColor(Eigen::Vector3d(0.25, 0.5, 0.75));
+        box->ComputeVertexNormals(/*normalized=*/true,
+                                  /*crease_angle_deg=*/45.0);
+        EXPECT_EQ(box->vertices_.size(), 24u);
+        EXPECT_EQ(box->vertex_normals_.size(), 24u);
+        EXPECT_EQ(box->vertex_colors_.size(), 24u);
+        for (size_t i = 0; i < box->vertex_normals_.size(); ++i) {
+            const Eigen::Vector3d &n = box->vertex_normals_[i];
+            EXPECT_NEAR(n.norm(), 1.0, 1e-12);
+            // Exactly one axis component has |n_d| == 1, the others are 0.
+            int ones = 0, zeros = 0;
+            for (int d = 0; d < 3; ++d) {
+                if (std::abs(std::abs(n(d)) - 1.0) < 1e-12) ones++;
+                if (std::abs(n(d)) < 1e-12) zeros++;
+            }
+            EXPECT_EQ(ones, 1);
+            EXPECT_EQ(zeros, 2);
+            EXPECT_NEAR((box->vertex_colors_[i] -
+                         Eigen::Vector3d(0.25, 0.5, 0.75))
+                                .norm(),
+                        0.0, 1e-12);
+        }
+
+        // Verify normalized=false returns unnormalized interior-angle-weighted
+        // normals (each corner of a box face has total interior angle pi/2).
+        auto box_unnorm = geometry::TriangleMesh::CreateBox(1.0, 1.0, 1.0);
+        box_unnorm->ComputeVertexNormals(/*normalized=*/false,
+                                         /*crease_angle_deg=*/45.0);
+        EXPECT_EQ(box_unnorm->vertices_.size(), 24u);
+        for (const auto &n : box_unnorm->vertex_normals_) {
+            EXPECT_NEAR(n.norm(), M_PI * 0.5, 1e-12);
+        }
+    }
+
+    // 2. Smooth subdivided icosphere: zero vertex splits at 45 deg, smooth
+    //    outward radial normals preserved.
+    {
+        auto sphere = geometry::TriangleMesh::CreateIcosahedron(1.0)
+                              ->SubdivideMidpoint(2);
+        for (auto &v : sphere->vertices_) {
+            v.normalize();
+        }
+        const size_t orig_verts = sphere->vertices_.size();
+        sphere->ComputeVertexNormals(/*normalized=*/true,
+                                     /*crease_angle_deg=*/45.0);
+        EXPECT_EQ(sphere->vertices_.size(), orig_verts);
+        for (size_t i = 0; i < sphere->vertices_.size(); ++i) {
+            EXPECT_NEAR(sphere->vertex_normals_[i].norm(), 1.0, 1e-12);
+            EXPECT_GT(sphere->vertex_normals_[i].dot(sphere->vertices_[i]),
+                      0.99);
+        }
+    }
+
+    // 3. Cylinder (curved barrel + flat end caps): rim splits cleanly from
+    //    end caps while barrel stays welded and smooth.
+    {
+        const int resolution = 20;
+        auto cyl = geometry::TriangleMesh::CreateCylinder(1.0, 2.0, resolution,
+                                                          /*split=*/4);
+        const size_t orig_verts = cyl->vertices_.size();
+        cyl->ComputeVertexNormals(/*normalized=*/true,
+                                  /*crease_angle_deg=*/45.0);
+        // Each of the 2 * resolution rim vertices splits into 2 (barrel + cap);
+        // interior barrel rings and the 2 cap centers stay unsplit.
+        EXPECT_EQ(cyl->vertices_.size(), orig_verts + 2u * resolution);
+
+        int cap_verts = 0;
+        int barrel_verts = 0;
+        for (size_t i = 0; i < cyl->vertices_.size(); ++i) {
+            const Eigen::Vector3d &n = cyl->vertex_normals_[i];
+            EXPECT_NEAR(n.norm(), 1.0, 1e-12);
+            if (std::abs(std::abs(n.z()) - 1.0) < 1e-6) {
+                cap_verts++;
+            } else if (std::abs(n.z()) < 1e-6) {
+                barrel_verts++;
+                // Radial normal on barrel aligns with (x, y, 0)
+                Eigen::Vector2d radial(cyl->vertices_[i].x(),
+                                       cyl->vertices_[i].y());
+                radial.normalize();
+                EXPECT_GT(n.x() * radial.x() + n.y() * radial.y(), 0.99);
+            } else {
+                ADD_FAILURE() << "Unexpected mixed cap/barrel normal: "
+                              << n.transpose();
+            }
+        }
+        EXPECT_EQ(cap_verts, 2 * (resolution + 1));
+        EXPECT_GT(barrel_verts, 2 * resolution);
+    }
+}
+
 TEST(TriangleMesh, ComputeAdjacencyList) {
     // 4-sided pyramid with A as top vertex, bottom has two triangles
     Eigen::Vector3d A(0, 0, 1);    // 0

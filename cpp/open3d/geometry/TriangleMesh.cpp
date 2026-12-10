@@ -135,19 +135,155 @@ TriangleMesh &TriangleMesh::ComputeTriangleNormals(
     return *this;
 }
 
-TriangleMesh &TriangleMesh::ComputeVertexNormals(bool normalized /* = true*/) {
-    ComputeTriangleNormals(false);
-    vertex_normals_.resize(vertices_.size());
-    std::fill(vertex_normals_.begin(), vertex_normals_.end(),
-              Eigen::Vector3d::Zero());
-    for (size_t i = 0; i < triangles_.size(); i++) {
-        auto &triangle = triangles_[i];
-        detail::AssertTriangleIndicesInRange(
-                triangle, static_cast<int64_t>(vertices_.size()));
-        vertex_normals_[triangle(0)] += triangle_normals_[i];
-        vertex_normals_[triangle(1)] += triangle_normals_[i];
-        vertex_normals_[triangle(2)] += triangle_normals_[i];
+TriangleMesh &TriangleMesh::ComputeVertexNormals(
+        bool normalized /* = true*/, double crease_angle_deg /* = 180.0*/) {
+    if (crease_angle_deg <= 0.0 || crease_angle_deg >= 180.0) {
+        ComputeTriangleNormals(false);
+        vertex_normals_.resize(vertices_.size());
+        std::fill(vertex_normals_.begin(), vertex_normals_.end(),
+                  Eigen::Vector3d::Zero());
+        for (size_t i = 0; i < triangles_.size(); i++) {
+            auto &triangle = triangles_[i];
+            detail::AssertTriangleIndicesInRange(
+                    triangle, static_cast<int64_t>(vertices_.size()));
+            vertex_normals_[triangle(0)] += triangle_normals_[i];
+            vertex_normals_[triangle(1)] += triangle_normals_[i];
+            vertex_normals_[triangle(2)] += triangle_normals_[i];
+        }
+        if (normalized) {
+            NormalizeNormals();
+        }
+        return *this;
     }
+
+    // Crease-angle normal splitting: group face-corners across manifold edges
+    // whose dihedral angle is <= crease_angle_deg, duplicate vertices with >1
+    // smooth fan cluster, and compute interior-angle-weighted vertex normals
+    // (Thürmer & Wüthrich 1998).
+    ComputeTriangleNormals(false);
+    const size_t num_faces = triangles_.size();
+    const size_t num_verts = vertices_.size();
+    if (num_faces == 0 || num_verts == 0) {
+        vertex_normals_.assign(num_verts, Eigen::Vector3d::Zero());
+        return *this;
+    }
+
+    std::vector<Eigen::Vector3d> unit_fn(num_faces, Eigen::Vector3d::Zero());
+    for (size_t f = 0; f < num_faces; ++f) {
+        const double len = triangle_normals_[f].norm();
+        if (len > 1e-12) {
+            unit_fn[f] = triangle_normals_[f] / len;
+        }
+    }
+
+    const double cos_thresh = std::cos(crease_angle_deg * M_PI / 180.0);
+    auto edges_to_triangles = GetEdgeToTrianglesMap();
+
+    const size_t num_corners = 3 * num_faces;
+    std::vector<int> parent(num_corners);
+    std::vector<uint8_t> rank(num_corners, 0);
+    for (size_t i = 0; i < num_corners; ++i) {
+        parent[i] = static_cast<int>(i);
+    }
+
+    auto Find = [&](int x) {
+        while (parent[x] != x) {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        return x;
+    };
+    auto Unite = [&](int a, int b) {
+        a = Find(a);
+        b = Find(b);
+        if (a == b) return;
+        if (rank[a] < rank[b]) std::swap(a, b);
+        parent[b] = a;
+        if (rank[a] == rank[b]) rank[a]++;
+    };
+
+    for (const auto &kv : edges_to_triangles) {
+        if (kv.second.size() != 2u) {
+            continue;
+        }
+        const int fa = kv.second[0];
+        const int fb = kv.second[1];
+        if (unit_fn[fa].dot(unit_fn[fb]) < cos_thresh) {
+            continue;
+        }
+        const int u = kv.first(0);
+        const int v = kv.first(1);
+        const Eigen::Vector3i &ta = triangles_[fa];
+        const Eigen::Vector3i &tb = triangles_[fb];
+
+        int ua = -1, va = -1, ub = -1, vb = -1;
+        for (int k = 0; k < 3; ++k) {
+            if (ta(k) == u) ua = k;
+            if (ta(k) == v) va = k;
+            if (tb(k) == u) ub = k;
+            if (tb(k) == v) vb = k;
+        }
+        if (ua >= 0 && ub >= 0) {
+            Unite(3 * fa + ua, 3 * fb + ub);
+        }
+        if (va >= 0 && vb >= 0) {
+            Unite(3 * fa + va, 3 * fb + vb);
+        }
+    }
+
+    // Keep the first smooth fan of each original vertex at its original index
+    // and only append duplicates for vertices with >1 smooth fan.
+    const bool has_vert_colors = HasVertexColors();
+    std::vector<int> root_to_vid(num_corners, -1);
+    std::vector<bool> orig_vid_claimed(num_verts, false);
+
+    for (size_t f = 0; f < num_faces; ++f) {
+        for (int k = 0; k < 3; ++k) {
+            const int corner = static_cast<int>(3 * f + k);
+            const int root = Find(corner);
+            int new_vid = root_to_vid[root];
+            if (new_vid < 0) {
+                const int old_vid = triangles_[f](k);
+                if (!orig_vid_claimed[old_vid]) {
+                    orig_vid_claimed[old_vid] = true;
+                    new_vid = old_vid;
+                } else {
+                    new_vid = static_cast<int>(vertices_.size());
+                    vertices_.push_back(vertices_[old_vid]);
+                    if (has_vert_colors) {
+                        vertex_colors_.push_back(vertex_colors_[old_vid]);
+                    }
+                }
+                root_to_vid[root] = new_vid;
+            }
+            triangles_[f](k) = new_vid;
+        }
+    }
+
+    // Accumulate interior-angle-weighted vertex normals (Thürmer & Wüthrich
+    // 1998) per smooth fan vertex.
+    vertex_normals_.assign(vertices_.size(), Eigen::Vector3d::Zero());
+    for (size_t f = 0; f < num_faces; ++f) {
+        const Eigen::Vector3i &tri = triangles_[f];
+        const Eigen::Vector3d &fn = unit_fn[f];
+        if (fn.squaredNorm() == 0.0) {
+            continue;
+        }
+        const Eigen::Vector3d p[3] = {vertices_[tri(0)], vertices_[tri(1)],
+                                      vertices_[tri(2)]};
+        for (int k = 0; k < 3; ++k) {
+            const Eigen::Vector3d e1 = p[(k + 1) % 3] - p[k];
+            const Eigen::Vector3d e2 = p[(k + 2) % 3] - p[k];
+            const double denom = e1.norm() * e2.norm();
+            if (denom > 1e-18) {
+                const double cos_ang =
+                        std::max(-1.0, std::min(1.0, e1.dot(e2) / denom));
+                const double angle = std::acos(cos_ang);
+                vertex_normals_[tri(k)] += angle * fn;
+            }
+        }
+    }
+
     if (normalized) {
         NormalizeNormals();
     }

@@ -10,8 +10,13 @@
 // clang-format off
 // include tbb before uvatlas
 #include <tbb/parallel_for.h>
+#include <tbb/parallel_sort.h>
 #include <UVAtlas.h>
 // clang-format on
+
+#include <algorithm>
+#include <numeric>
+#include <vector>
 
 namespace open3d {
 namespace t {
@@ -64,38 +69,40 @@ void ComputeUVAtlasPartition(TriangleMesh mesh,
         return (uint64_t(std::min(idx1, idx2)) << 32) | std::max(idx1, idx2);
     };
 
-    // Compute adjacency as described here
+    // Compute adjacency via flat sorted half-edges (no std::unordered_map).
     // https://github.com/microsoft/DirectXMesh/wiki/DirectXMesh
-    std::vector<uint32_t> adj(triangles.NumElements());
+    std::vector<uint32_t> adj(triangles.NumElements(), INVALID);
     {
-        std::unordered_map<Edge_t, AdjTriangles_t> edge_adjtriangle_map;
+        const int64_t num_corners = num_triangles * 3;
+        std::vector<std::pair<uint64_t, uint32_t>> edges(
+                static_cast<size_t>(num_corners));
         for (int64_t i = 0; i < num_triangles; ++i) {
             const uint32_t* t_ptr = triangles_ptr + i * 3;
-
             for (int j = 0; j < 3; ++j) {
-                auto e = MakeEdge(t_ptr[j], t_ptr[(j + 1) % 3]);
-                auto it = edge_adjtriangle_map.find(e);
-                if (it != edge_adjtriangle_map.end()) {
-                    it->second.second = i;
-                } else {
-                    edge_adjtriangle_map[e] = AdjTriangles_t(i, INVALID);
-                }
+                edges[static_cast<size_t>(i * 3 + j)] = {
+                        MakeEdge(t_ptr[j], t_ptr[(j + 1) % 3]),
+                        static_cast<uint32_t>(i * 3 + j)};
             }
         }
-
-        // second pass filling the adj array
-        int64_t linear_idx = 0;
-        for (int64_t i = 0; i < num_triangles; ++i) {
-            const uint32_t* t_ptr = triangles_ptr + i * 3;
-            for (int j = 0; j < 3; ++j, ++linear_idx) {
-                auto e = MakeEdge(t_ptr[j], t_ptr[(j + 1) % 3]);
-                auto& adjacent_tri = edge_adjtriangle_map[e];
-                if (adjacent_tri.first != i) {
-                    adj[linear_idx] = adjacent_tri.first;
-                } else {
-                    adj[linear_idx] = adjacent_tri.second;
-                }
+        tbb::parallel_sort(edges.begin(), edges.end(),
+                           [](const std::pair<uint64_t, uint32_t>& a,
+                              const std::pair<uint64_t, uint32_t>& b) {
+                               return a.first < b.first ||
+                                      (a.first == b.first &&
+                                       a.second < b.second);
+                           });
+        for (int64_t idx = 0; idx < num_corners;) {
+            int64_t end = idx + 1;
+            while (end < num_corners && edges[end].first == edges[idx].first) {
+                ++end;
             }
+            if (end - idx == 2) {
+                const uint32_t c0 = edges[idx].second;
+                const uint32_t c1 = edges[idx + 1].second;
+                adj[c0] = c1 / 3;
+                adj[c1] = c0 / 3;
+            }
+            idx = end;
         }
     }
 
@@ -146,16 +153,78 @@ std::tuple<float, int, int> ComputeUVAtlas(TriangleMesh& mesh,
                                            const float max_stretch,
                                            int parallel_partitions,
                                            int nthreads) {
-    const int64_t num_verts = mesh.GetVertexPositions().GetLength();
+    const int64_t num_faces = mesh.GetTriangleIndices().GetLength();
 
-    // create temporary mesh for partitioning
+    // Create temporary CPU mesh for UVAtlas partitioning, reusing precomputed
+    // "chart_ids" if present or computing normal-cone charts on mesh.GetDevice().
     TriangleMesh mesh_tmp(
             mesh.GetVertexPositions().To(core::Device()).Contiguous(),
             mesh.GetTriangleIndices().To(core::Device()).Contiguous());
-    if (parallel_partitions > 1) {
-        const int max_points_per_partition =
-                (num_verts - 1) / (parallel_partitions - 1);
-        parallel_partitions = mesh_tmp.PCAPartition(max_points_per_partition);
+    if (parallel_partitions > 1 && num_faces > 0) {
+        core::Tensor chart_ids_cpu;
+        if (mesh.HasTriangleAttr("chart_ids")) {
+            chart_ids_cpu = mesh.GetTriangleAttr("chart_ids")
+                                    .To(core::Device(), core::Int32)
+                                    .Contiguous();
+        } else {
+            TriangleMesh dev_tmp(mesh.GetVertexPositions().Contiguous(),
+                                 mesh.GetTriangleIndices().Contiguous());
+            dev_tmp.ComputeCharts();
+            chart_ids_cpu = dev_tmp.GetTriangleAttr("chart_ids")
+                                    .To(core::Device(), core::Int32)
+                                    .Contiguous();
+        }
+
+        const int32_t* cids = chart_ids_cpu.GetDataPtr<int32_t>();
+        int32_t max_cid = 0;
+        for (int64_t i = 0; i < num_faces; ++i) {
+            if (cids[i] > max_cid) max_cid = cids[i];
+        }
+        const int num_charts = max_cid + 1;
+        parallel_partitions = std::min(parallel_partitions, num_charts);
+
+        if (parallel_partitions > 1) {
+            std::vector<int64_t> chart_sizes(static_cast<size_t>(num_charts), 0);
+            for (int64_t i = 0; i < num_faces; ++i) {
+                if (cids[i] >= 0) {
+                    ++chart_sizes[static_cast<size_t>(cids[i])];
+                }
+            }
+            std::vector<int32_t> chart_order(static_cast<size_t>(num_charts));
+            std::iota(chart_order.begin(), chart_order.end(), 0);
+            std::sort(chart_order.begin(), chart_order.end(),
+                      [&](int32_t a, int32_t b) {
+                          return chart_sizes[static_cast<size_t>(a)] >
+                                 chart_sizes[static_cast<size_t>(b)];
+                      });
+
+            std::vector<int64_t> bin_loads(
+                    static_cast<size_t>(parallel_partitions), 0);
+            std::vector<int32_t> chart_to_bin(
+                    static_cast<size_t>(num_charts), 0);
+            for (int32_t cid : chart_order) {
+                int best_bin = 0;
+                for (int b = 1; b < parallel_partitions; ++b) {
+                    if (bin_loads[static_cast<size_t>(b)] <
+                        bin_loads[static_cast<size_t>(best_bin)]) {
+                        best_bin = b;
+                    }
+                }
+                chart_to_bin[static_cast<size_t>(cid)] = best_bin;
+                bin_loads[static_cast<size_t>(best_bin)] +=
+                        chart_sizes[static_cast<size_t>(cid)];
+            }
+
+            core::Tensor part_ids({num_faces}, core::Int32);
+            int32_t* pids = part_ids.GetDataPtr<int32_t>();
+            for (int64_t i = 0; i < num_faces; ++i) {
+                pids[i] = chart_to_bin[static_cast<size_t>(
+                        std::max<int32_t>(0, cids[i]))];
+            }
+            mesh_tmp.SetTriangleAttr("partition_ids", part_ids);
+        }
+    } else {
+        parallel_partitions = 1;
     }
     utility::LogInfo("actual parallel_partitions {}", parallel_partitions);
     mesh_tmp.SetTriangleAttr(

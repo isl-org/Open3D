@@ -716,26 +716,68 @@ LineSet TriangleMesh::SlicePlane(
 }
 
 TriangleMesh TriangleMesh::SimplifyQuadricDecimation(
-        double target_reduction, bool preserve_volume) const {
-    using namespace vtkutils;
-    if (target_reduction >= 1.0 || target_reduction < 0) {
+        double target_reduction, bool /*preserve_volume*/) const {
+    if (target_reduction >= 1.0 || target_reduction < 0.0) {
         utility::LogError(
                 "target_reduction must be in the range [0,1) but is {}",
                 target_reduction);
     }
+    if (!HasTriangleIndices() || GetTriangleIndices().GetLength() == 0) {
+        return Clone();
+    }
+    const int64_t num_tris = GetTriangleIndices().GetLength();
+    const int64_t target_tris = std::max<int64_t>(
+            1, static_cast<int64_t>(
+                       std::llround((1.0 - target_reduction) * num_tris)));
+    return SimplifyQuadricDecimation(target_tris);
+}
 
-    // exclude attributes because they will not be preserved
-    auto polydata = CreateVtkPolyDataFromGeometry(*this, {}, {}, {}, {}, false);
+TriangleMesh TriangleMesh::SimplifyQuadricDecimation(
+        int64_t target_number_of_triangles,
+        double maximum_error,
+        double boundary_weight,
+        double lambda_edge_length,
+        double lambda_skinny,
+        int max_passes) const {
+    if (!HasVertexPositions() || !HasTriangleIndices() ||
+        GetVertexPositions().GetLength() == 0 ||
+        GetTriangleIndices().GetLength() == 0) {
+        return Clone();
+    }
+    if (target_number_of_triangles <= 0) {
+        target_number_of_triangles = 1;
+    }
 
-    vtkNew<vtkQuadricDecimation> decimate;
-    decimate->SetInputData(polydata);
-    decimate->SetTargetReduction(target_reduction);
-    decimate->SetVolumePreservation(preserve_volume);
-    decimate->Update();
-    auto decimated_polydata = decimate->GetOutput();
+    const core::Device device = GetDevice();
+    core::Tensor verts = GetVertexPositions().Contiguous();
+    core::Tensor tris = GetTriangleIndices().Contiguous();
+    std::pair<core::Tensor, core::Tensor> res;
 
-    return CreateTriangleMeshFromVtkPolyData(decimated_polydata,
-                                             /*copy=*/true);
+    if (device.IsCPU()) {
+        res = kernel::trianglemesh::SimplifyQuadricDecimationCPU(
+                verts, tris, target_number_of_triangles, maximum_error,
+                boundary_weight, lambda_edge_length, lambda_skinny, max_passes);
+    } else if (device.IsSYCL()) {
+#ifdef BUILD_SYCL_MODULE
+        res = kernel::trianglemesh::SimplifyQuadricDecimationSYCL(
+                verts, tris, target_number_of_triangles, maximum_error,
+                boundary_weight, lambda_edge_length, lambda_skinny, max_passes);
+#else
+        utility::LogError("Not compiled with SYCL support.");
+#endif
+    } else if (device.IsCUDA()) {
+#ifdef BUILD_CUDA_MODULE
+        res = kernel::trianglemesh::SimplifyQuadricDecimationCUDA(
+                verts, tris, target_number_of_triangles, maximum_error,
+                boundary_weight, lambda_edge_length, lambda_skinny, max_passes);
+#else
+        utility::LogError("Not compiled with CUDA support.");
+#endif
+    } else {
+        utility::LogError("Unsupported device {}", device.ToString());
+    }
+
+    return TriangleMesh(res.first, res.second);
 }
 
 namespace {
@@ -1405,44 +1447,50 @@ TriangleMesh TriangleMesh::RemoveUnreferencedVertices() {
     }
     GetVertexAttr().AssertSizeSynchronized();
 
-    core::Dtype tri_dtype = HasTriangleIndices()
-                                    ? GetTriangleIndices().GetDtype()
-                                    : core::Int64;
-
     int64_t num_verts_old = GetVertexPositions().GetLength();
-    // int mask for vertices as we need to remap indices.
-    core::Tensor vertex_mask = core::Tensor::Zeros({num_verts_old}, tri_dtype);
+    const core::Device device = GetDevice();
 
     if (!HasTriangleIndices() || GetTriangleIndices().GetLength() == 0) {
         utility::LogWarning(
                 "[RemoveUnreferencedVertices] TriangleMesh has no triangles. "
                 "Removing all vertices.");
-        // in this case we need to empty vertices and their attributes
-    } else {
-        GetTriangleAttr().AssertSizeSynchronized();
-        core::Tensor tris_cpu =
-                GetTriangleIndices().To(core::Device()).Contiguous();
-        DISPATCH_INT_DTYPE_PREFIX_TO_TEMPLATE(tri_dtype, tris, [&]() {
-            scalar_tris_t *tris_ptr = tris_cpu.GetDataPtr<scalar_tris_t>();
-            scalar_tris_t *vertex_mask_ptr =
-                    vertex_mask.GetDataPtr<scalar_tris_t>();
-            for (int i = 0; i < tris_cpu.GetLength(); i++) {
-                vertex_mask_ptr[tris_ptr[3 * i]] = 1;
-                vertex_mask_ptr[tris_ptr[3 * i + 1]] = 1;
-                vertex_mask_ptr[tris_ptr[3 * i + 2]] = 1;
-            }
-
-            UpdateTriangleIndicesByVertexMask<scalar_tris_t>(tris_cpu,
-                                                             vertex_mask);
-        });
-        SetTriangleIndices(tris_cpu.To(GetDevice()));
+        core::Tensor empty_mask({num_verts_old}, core::Bool, device);
+        empty_mask.Fill(false);
+        for (auto item : GetVertexAttr()) {
+            SetVertexAttr(item.first, item.second.IndexGet({empty_mask}));
+        }
+        return *this;
     }
 
-    // send the vertex mask to original device and apply to
-    // vertices
-    vertex_mask = vertex_mask.To(GetDevice(), core::Bool);
+    GetTriangleAttr().AssertSizeSynchronized();
+    core::Tensor verts = GetVertexPositions().Contiguous();
+    core::Tensor tris = GetTriangleIndices().Contiguous();
+    core::Tensor gather_idx;
+
+    if (device.IsCPU()) {
+        kernel::trianglemesh::CompactVerticesCPU(verts, tris, gather_idx);
+    } else if (device.IsSYCL()) {
+#ifdef BUILD_SYCL_MODULE
+        kernel::trianglemesh::CompactVerticesSYCL(verts, tris, gather_idx);
+#else
+        utility::LogError("Not compiled with SYCL support.");
+#endif
+    } else if (device.IsCUDA()) {
+#ifdef BUILD_CUDA_MODULE
+        kernel::trianglemesh::CompactVerticesCUDA(verts, tris, gather_idx);
+#else
+        utility::LogError("Not compiled with CUDA support.");
+#endif
+    } else {
+        utility::LogError("Unsupported device {}", device.ToString());
+    }
+
+    SetTriangleIndices(tris);
+    SetVertexPositions(verts);
     for (auto item : GetVertexAttr()) {
-        SetVertexAttr(item.first, item.second.IndexGet({vertex_mask}));
+        if (item.first != "positions") {
+            SetVertexAttr(item.first, item.second.IndexGet({gather_idx}));
+        }
     }
 
     utility::LogDebug(
@@ -1450,6 +1498,207 @@ TriangleMesh TriangleMesh::RemoveUnreferencedVertices() {
             static_cast<int>(num_verts_old - GetVertexPositions().GetLength()));
 
     return *this;
+}
+
+TriangleMesh &TriangleMesh::RemoveDuplicatedTriangles(double area_eps) {
+    if (!HasVertexPositions() || !HasTriangleIndices() ||
+        GetTriangleIndices().GetLength() == 0) {
+        return *this;
+    }
+    GetTriangleAttr().AssertSizeSynchronized();
+    const core::Device device = GetDevice();
+    core::Tensor verts = GetVertexPositions().Contiguous();
+    core::Tensor tris = GetTriangleIndices().Contiguous();
+    core::Tensor keep_idx;
+
+    if (device.IsCPU()) {
+        kernel::trianglemesh::RemoveDuplicatedTrianglesCPU(verts, tris,
+                                                           area_eps, keep_idx);
+    } else if (device.IsSYCL()) {
+#ifdef BUILD_SYCL_MODULE
+        kernel::trianglemesh::RemoveDuplicatedTrianglesSYCL(verts, tris,
+                                                            area_eps, keep_idx);
+#else
+        utility::LogError("Not compiled with SYCL support.");
+#endif
+    } else if (device.IsCUDA()) {
+#ifdef BUILD_CUDA_MODULE
+        kernel::trianglemesh::RemoveDuplicatedTrianglesCUDA(verts, tris,
+                                                            area_eps, keep_idx);
+#else
+        utility::LogError("Not compiled with CUDA support.");
+#endif
+    } else {
+        utility::LogError("Unsupported device {}", device.ToString());
+    }
+
+    for (auto item : GetTriangleAttr()) {
+        SetTriangleAttr(item.first, item.second.IndexGet({keep_idx}));
+    }
+    return *this;
+}
+
+TriangleMesh &TriangleMesh::RepairNonManifoldEdges() {
+    if (!HasVertexPositions() || !HasTriangleIndices() ||
+        GetTriangleIndices().GetLength() == 0) {
+        return *this;
+    }
+    GetVertexAttr().AssertSizeSynchronized();
+    const core::Device device = GetDevice();
+    core::Tensor tris = GetTriangleIndices().Contiguous();
+    core::Tensor new_tris, gather_idx;
+
+    if (device.IsCPU()) {
+        kernel::trianglemesh::RepairNonManifoldEdgesCPU(tris, new_tris,
+                                                        gather_idx);
+    } else if (device.IsSYCL()) {
+#ifdef BUILD_SYCL_MODULE
+        kernel::trianglemesh::RepairNonManifoldEdgesSYCL(tris, new_tris,
+                                                         gather_idx);
+#else
+        utility::LogError("Not compiled with SYCL support.");
+#endif
+    } else if (device.IsCUDA()) {
+#ifdef BUILD_CUDA_MODULE
+        kernel::trianglemesh::RepairNonManifoldEdgesCUDA(tris, new_tris,
+                                                         gather_idx);
+#else
+        utility::LogError("Not compiled with CUDA support.");
+#endif
+    } else {
+        utility::LogError("Unsupported device {}", device.ToString());
+    }
+
+    SetTriangleIndices(new_tris);
+    for (auto item : GetVertexAttr()) {
+        SetVertexAttr(item.first, item.second.IndexGet({gather_idx}));
+    }
+    return *this;
+}
+
+TriangleMesh &TriangleMesh::RemoveSmallConnectedComponents(
+        double min_area, int64_t min_faces, bool remove_unreferenced) {
+    if (!HasVertexPositions() || !HasTriangleIndices() ||
+        GetTriangleIndices().GetLength() == 0) {
+        return *this;
+    }
+    GetTriangleAttr().AssertSizeSynchronized();
+    const core::Device device = GetDevice();
+    core::Tensor verts = GetVertexPositions().Contiguous();
+    core::Tensor tris = GetTriangleIndices().Contiguous();
+    core::Tensor keep_idx;
+
+    if (device.IsCPU()) {
+        kernel::trianglemesh::RemoveSmallConnectedComponentsCPU(
+                verts, tris, min_area, min_faces, keep_idx);
+    } else if (device.IsSYCL()) {
+#ifdef BUILD_SYCL_MODULE
+        kernel::trianglemesh::RemoveSmallConnectedComponentsSYCL(
+                verts, tris, min_area, min_faces, keep_idx);
+#else
+        utility::LogError("Not compiled with SYCL support.");
+#endif
+    } else if (device.IsCUDA()) {
+#ifdef BUILD_CUDA_MODULE
+        kernel::trianglemesh::RemoveSmallConnectedComponentsCUDA(
+                verts, tris, min_area, min_faces, keep_idx);
+#else
+        utility::LogError("Not compiled with CUDA support.");
+#endif
+    } else {
+        utility::LogError("Unsupported device {}", device.ToString());
+    }
+
+    for (auto item : GetTriangleAttr()) {
+        SetTriangleAttr(item.first, item.second.IndexGet({keep_idx}));
+    }
+    if (remove_unreferenced) {
+        RemoveUnreferencedVertices();
+    }
+    return *this;
+}
+
+TriangleMesh &TriangleMesh::OrientTriangles(
+        const core::Tensor &ref_face_normals) {
+    if (!HasVertexPositions() || !HasTriangleIndices() ||
+        GetTriangleIndices().GetLength() == 0) {
+        return *this;
+    }
+    const core::Device device = GetDevice();
+    core::Tensor verts = GetVertexPositions().Contiguous();
+    core::Tensor tris = GetTriangleIndices().Contiguous();
+
+    if (device.IsCPU()) {
+        kernel::trianglemesh::OrientTrianglesCPU(verts, tris, ref_face_normals);
+    } else if (device.IsSYCL()) {
+#ifdef BUILD_SYCL_MODULE
+        kernel::trianglemesh::OrientTrianglesSYCL(verts, tris,
+                                                  ref_face_normals);
+#else
+        utility::LogError("Not compiled with SYCL support.");
+#endif
+    } else if (device.IsCUDA()) {
+#ifdef BUILD_CUDA_MODULE
+        kernel::trianglemesh::OrientTrianglesCUDA(verts, tris,
+                                                  ref_face_normals);
+#else
+        utility::LogError("Not compiled with CUDA support.");
+#endif
+    } else {
+        utility::LogError("Unsupported device {}", device.ToString());
+    }
+
+    SetTriangleIndices(tris);
+    return *this;
+}
+
+int TriangleMesh::ComputeCharts(double threshold_cone_half_angle_rad,
+                                int refine_iterations,
+                                int global_iterations,
+                                double smooth_strength,
+                                double area_penalty_weight,
+                                double perimeter_area_ratio_weight) {
+    if (!HasVertexPositions() || !HasTriangleIndices() ||
+        GetTriangleIndices().GetLength() == 0) {
+        SetTriangleAttr("chart_ids",
+                        core::Tensor({0}, core::Int32, GetDevice()));
+        return 0;
+    }
+    const core::Device device = GetDevice();
+    core::Tensor verts = GetVertexPositions().Contiguous();
+    core::Tensor tris = GetTriangleIndices().Contiguous();
+    core::Tensor chart_ids;
+    int num_charts = 0;
+
+    if (device.IsCPU()) {
+        num_charts = kernel::trianglemesh::ComputeChartsCPU(
+                verts, tris, threshold_cone_half_angle_rad, refine_iterations,
+                global_iterations, smooth_strength, area_penalty_weight,
+                perimeter_area_ratio_weight, chart_ids);
+    } else if (device.IsSYCL()) {
+#ifdef BUILD_SYCL_MODULE
+        num_charts = kernel::trianglemesh::ComputeChartsSYCL(
+                verts, tris, threshold_cone_half_angle_rad, refine_iterations,
+                global_iterations, smooth_strength, area_penalty_weight,
+                perimeter_area_ratio_weight, chart_ids);
+#else
+        utility::LogError("Not compiled with SYCL support.");
+#endif
+    } else if (device.IsCUDA()) {
+#ifdef BUILD_CUDA_MODULE
+        num_charts = kernel::trianglemesh::ComputeChartsCUDA(
+                verts, tris, threshold_cone_half_angle_rad, refine_iterations,
+                global_iterations, smooth_strength, area_penalty_weight,
+                perimeter_area_ratio_weight, chart_ids);
+#else
+        utility::LogError("Not compiled with CUDA support.");
+#endif
+    } else {
+        utility::LogError("Unsupported device {}", device.ToString());
+    }
+
+    SetTriangleAttr("chart_ids", chart_ids);
+    return num_charts;
 }
 
 namespace {

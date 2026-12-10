@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include <cmath>
+#include <limits>
 #include <list>
 #include <type_traits>
 #include <unordered_map>
@@ -814,21 +816,27 @@ public:
     /// corresponding vertex in the original mesh.
     TriangleMesh ComputeConvexHull(bool joggle_inputs = false) const;
 
-    /// Function to simplify mesh using Quadric Error Metric Decimation by
-    /// Garland and Heckbert.
-    ///
-    /// This function always uses the CPU device.
+    /// Function to simplify mesh using parallel non-manifold Quadric Error
+    /// Metric Decimation.
     ///
     /// \param target_reduction The factor of triangles to delete, i.e.,
     /// setting this to 0.9 will return a mesh with about 10% of the original
     /// triangle count.
-    /// It is not guaranteed that the target reduction factor will be reached.
-    /// \param preserve_volume If set to true this enables volume preservation
-    /// which reduces the error in triangle normal direction.
+    /// \param preserve_volume Unused; retained for API compatibility.
     ///
     /// \return Simplified TriangleMesh.
     TriangleMesh SimplifyQuadricDecimation(double target_reduction,
-                                           bool preserve_volume = true) const;
+                                           bool preserve_volume = false) const;
+
+    /// Function to simplify mesh using parallel non-manifold Quadric Error
+    /// Metric Decimation with link-condition and edge/sliver regularization.
+    TriangleMesh SimplifyQuadricDecimation(
+            int64_t target_number_of_triangles,
+            double maximum_error = std::numeric_limits<double>::infinity(),
+            double boundary_weight = 10.0,
+            double lambda_edge_length = 1e-2,
+            double lambda_skinny = 1e-3,
+            int max_passes = 64) const;
 
     /// Computes the mesh that encompasses the union of the volumes of two
     /// meshes.
@@ -1077,6 +1085,33 @@ public:
     /// `<= 2`. If mesh is empty or has no triangles, prints a warning and
     /// returns immediately. \return The reference to itself.
     TriangleMesh RemoveNonManifoldEdges();
+
+    /// Removes duplicated and degenerate triangles (area <= area_eps).
+    TriangleMesh &RemoveDuplicatedTriangles(double area_eps = 1e-14);
+
+    /// Repairs non-manifold edges non-destructively by splitting vertex
+    /// neighborhoods across manifold sheets.
+    TriangleMesh &RepairNonManifoldEdges();
+
+    /// Removes connected components smaller than min_area or min_faces,
+    /// retaining the largest component if all fall below threshold.
+    TriangleMesh &RemoveSmallConnectedComponents(
+            double min_area = 1e-5,
+            int64_t min_faces = 0,
+            bool remove_unreferenced = true);
+
+    /// Unifies triangle winding orientations consistently across components.
+    TriangleMesh &OrientTriangles(
+            const core::Tensor &ref_face_normals = core::Tensor());
+
+    /// Partitions faces into normal-cone charts and stores "chart_ids" Int32
+    /// triangle attribute.
+    int ComputeCharts(double threshold_cone_half_angle_rad = M_PI / 2.0,
+                      int refine_iterations = 0,
+                      int global_iterations = 1,
+                      double smooth_strength = 1.0,
+                      double area_penalty_weight = 1e-3,
+                      double perimeter_area_ratio_weight = 1e-4);
 
     /// Returns the non-manifold edges of the triangle mesh.
     /// If \param allow_boundary_edges is set to false, then also boundary
