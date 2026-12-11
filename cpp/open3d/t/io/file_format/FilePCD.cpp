@@ -8,10 +8,12 @@
 #include <liblzf/lzf.h>
 
 #include <cinttypes>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <sstream>
+#include <unordered_set>
 
 #include "open3d/core/Dtype.h"
 #include "open3d/core/ParallelFor.h"
@@ -61,6 +63,30 @@ public:
     std::unordered_map<std::string, bool> has_attr;
     std::unordered_map<std::string, core::Dtype> attr_dtype;
 };
+
+static bool CheckPCDFieldLayout(const PCDHeader &header) {
+    std::int64_t expected_offset = 0;
+    std::int64_t expected_count_offset = 0;
+    for (const auto &field : header.fields) {
+        if (field.size <= 0 || field.count <= 0 ||
+            field.offset != expected_offset ||
+            field.count_offset != expected_count_offset) {
+            return false;
+        }
+        const std::int64_t field_size =
+                static_cast<std::int64_t>(field.size) * field.count;
+        if (field_size > header.pointsize - expected_offset) {
+            return false;
+        }
+        expected_offset += field_size;
+        expected_count_offset += field.count;
+        if (expected_count_offset > header.elementnum) {
+            return false;
+        }
+    }
+    return expected_offset == header.pointsize &&
+           expected_count_offset == header.elementnum;
+}
 
 struct ReadAttributePtr {
     ReadAttributePtr(void *data_ptr = nullptr,
@@ -130,14 +156,25 @@ static bool InitializeHeader(PCDHeader &header) {
         utility::LogWarning("[Write PCD] PCD has no fields.");
         return false;
     }
+    if (!CheckPCDFieldLayout(header)) {
+        utility::LogWarning("[InitializeHeader] PCD field layout is invalid.");
+        return false;
+    }
     header.has_attr["positions"] = false;
     header.has_attr["normals"] = false;
     header.has_attr["colors"] = false;
 
     std::unordered_set<std::string> known_field;
+    std::unordered_set<std::string> field_names;
     std::unordered_map<std::string, core::Dtype> field_dtype;
 
     for (const auto &field : header.fields) {
+        if (!field_names.insert(field.name).second) {
+            utility::LogWarning(
+                    "[InitializeHeader] Duplicate PCD field name '{}'.",
+                    field.name);
+            return false;
+        }
         if (field.name == "x" || field.name == "y" || field.name == "z" ||
             field.name == "normal_x" || field.name == "normal_y" ||
             field.name == "normal_z" || field.name == "rgb" ||
@@ -146,6 +183,14 @@ static bool InitializeHeader(PCDHeader &header) {
             field_dtype[field.name] =
                     GetDtypeFromPCDHeaderField(field.type, field.size);
         } else {
+            if (field.name == "positions" || field.name == "normals" ||
+                field.name == "colors") {
+                utility::LogWarning(
+                        "[InitializeHeader] PCD field '{}' conflicts with a "
+                        "reserved point attribute.",
+                        field.name);
+                return false;
+            }
             header.has_attr[field.name] = true;
             header.attr_dtype[field.name] =
                     GetDtypeFromPCDHeaderField(field.type, field.size);
@@ -176,12 +221,18 @@ static bool InitializeHeader(PCDHeader &header) {
         if ((field_dtype["normal_x"] == field_dtype["normal_y"]) &&
             (field_dtype["normal_x"] == field_dtype["normal_z"])) {
             header.has_attr["normals"] = true;
-            header.attr_dtype["normals"] = field_dtype["x"];
+            header.attr_dtype["normals"] = field_dtype["normal_x"];
         } else {
             utility::LogWarning(
                     "[InitializeHeader] Dtype for normals data are not same.");
             return false;
         }
+    } else if (known_field.count("normal_x") || known_field.count("normal_y") ||
+               known_field.count("normal_z")) {
+        utility::LogWarning(
+                "[InitializeHeader] PCD normal fields must include "
+                "normal_x, normal_y, and normal_z.");
+        return false;
     }
 
     if (known_field.count("rgb")) {
@@ -601,6 +652,17 @@ static bool ReadPCDData(FILE *file,
                 "PCD data with {:d} compressed size, and {:d} uncompressed "
                 "size.",
                 compressed_size, uncompressed_size);
+        const std::uint64_t expected_uncompressed_size =
+                static_cast<std::uint64_t>(header.pointsize) *
+                static_cast<std::uint64_t>(header.points);
+        if (expected_uncompressed_size != uncompressed_size) {
+            utility::LogWarning(
+                    "[ReadPCDData] Uncompressed size {} does not match the "
+                    "expected size {}.",
+                    uncompressed_size, expected_uncompressed_size);
+            pointcloud.Clear();
+            return false;
+        }
         std::unique_ptr<char[]> buffer_compressed(new char[compressed_size]);
         reporter.Update(int(reporter_total * .1));
         if (fread(buffer_compressed.get(), 1, compressed_size, file) !=
@@ -620,7 +682,13 @@ static bool ReadPCDData(FILE *file,
             return false;
         }
         for (const auto &field : header.fields) {
-            const char *base_ptr = buffer.get() + field.offset * header.points;
+            const std::size_t field_size =
+                    static_cast<std::size_t>(field.size) *
+                    static_cast<std::size_t>(field.count);
+            const char *base_ptr =
+                    buffer.get() +
+                    static_cast<std::size_t>(field.offset) *
+                            static_cast<std::size_t>(header.points);
             double progress =
                     double(base_ptr - buffer.get()) / uncompressed_size;
             reporter.Update(int(reporter_total * (progress + .2)));
@@ -628,13 +696,15 @@ static bool ReadPCDData(FILE *file,
                 for (int i = 0; i < header.points; ++i) {
                     ReadBinaryPCDColorsFromField(
                             map_field_to_attr_ptr["colors"], field,
-                            base_ptr + i * field.size * field.count, i);
+                            base_ptr + static_cast<std::size_t>(i) * field_size,
+                            i);
                 }
             } else {
                 for (int i = 0; i < header.points; ++i) {
                     ReadBinaryPCDElementsFromField(
                             map_field_to_attr_ptr[field.name], field,
-                            base_ptr + i * field.size * field.count, i);
+                            base_ptr + static_cast<std::size_t>(i) * field_size,
+                            i);
                 }
             }
         }
