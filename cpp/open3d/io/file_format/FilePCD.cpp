@@ -5,12 +5,18 @@
 // SPDX-License-Identifier: MIT
 // ----------------------------------------------------------------------------
 
+#include "open3d/io/file_format/FilePCD.h"
+
 #include <liblzf/lzf.h>
 
+#include <algorithm>
+#include <charconv>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <sstream>
+#include <limits>
+#include <locale>
 #include <unordered_set>
 
 #include "open3d/io/FileFormatIO.h"
@@ -27,238 +33,174 @@
 
 namespace open3d {
 
+namespace io {
+namespace pcd {
 namespace {
-using namespace io;
 
-enum PCDDataType {
-    PCD_DATA_ASCII = 0,
-    PCD_DATA_BINARY = 1,
-    PCD_DATA_BINARY_COMPRESSED = 2
-};
-
-struct PCLPointField {
-public:
-    std::string name;
-    int size;
-    char type;
-    int count;
-    // helper variable
-    int count_offset;
-    int offset;
-};
-
-struct PCDHeader {
-public:
-    std::string version;
-    std::vector<PCLPointField> fields;
-    int width;
-    int height;
-    int points;
-    PCDDataType datatype;
-    std::string viewpoint;
-    // helper variables
-    int elementnum;
-    int pointsize;
-    bool has_points;
-    bool has_normals;
-    bool has_colors;
-};
-
-bool CheckPCDFieldLayout(const PCDHeader &header) {
-    int64_t expected_offset = 0;
-    int64_t expected_count_offset = 0;
-    for (const auto &field : header.fields) {
-        if (field.size <= 0 || field.count <= 0 ||
-            field.offset != expected_offset ||
-            field.count_offset != expected_count_offset) {
-            return false;
-        }
-        const int64_t field_size =
-                static_cast<int64_t>(field.size) * field.count;
-        if (field_size > header.pointsize - expected_offset) {
-            return false;
-        }
-        expected_offset += field_size;
-        expected_count_offset += field.count;
-        if (expected_count_offset > header.elementnum) {
-            return false;
-        }
-    }
-    return expected_offset == header.pointsize &&
-           expected_count_offset == header.elementnum;
+bool ParsePositiveInt(const std::string &token, int &value) {
+    const char *end = token.data() + token.size();
+    const auto result =
+            std::from_chars(token.data() + (token.front() == '+'), end, value);
+    return result.ec == std::errc{} && result.ptr == end && value > 0;
 }
 
-bool CheckHeader(PCDHeader &header) {
-    if (header.points <= 0 || header.pointsize <= 0) {
-        utility::LogWarning("[CheckHeader] PCD has no data.");
-        return false;
-    }
-    if (header.fields.size() == 0 || header.pointsize <= 0) {
-        utility::LogWarning("[CheckHeader] PCD has no fields.");
-        return false;
-    }
-    header.has_points = false;
-    header.has_normals = false;
-    header.has_colors = false;
-    bool has_x = false;
-    bool has_y = false;
-    bool has_z = false;
-    bool has_normal_x = false;
-    bool has_normal_y = false;
-    bool has_normal_z = false;
-    bool has_rgb = false;
-    bool has_rgba = false;
-    std::unordered_set<std::string> field_names;
-    for (const auto &field : header.fields) {
-        if (!field_names.insert(field.name).second) {
-            utility::LogWarning("[CheckHeader] Duplicate PCD field name '{}'.",
-                                field.name);
+bool InitializeLayout(PCDHeader &header) {
+    std::unordered_set<std::string> names;
+    for (auto &field : header.fields) {
+        if (field.name != "_" && !names.insert(field.name).second) {
+            utility::LogWarning("Duplicate PCD field '{}'.", field.name);
             return false;
         }
-        if (field.name == "x") {
-            has_x = true;
-        } else if (field.name == "y") {
-            has_y = true;
-        } else if (field.name == "z") {
-            has_z = true;
-        } else if (field.name == "normal_x") {
-            has_normal_x = true;
-        } else if (field.name == "normal_y") {
-            has_normal_y = true;
-        } else if (field.name == "normal_z") {
-            has_normal_z = true;
-        } else if (field.name == "rgb") {
-            has_rgb = true;
-        } else if (field.name == "rgba") {
-            has_rgba = true;
+        const auto bytes = static_cast<std::int64_t>(field.size) * field.count;
+        if (bytes > std::numeric_limits<int>::max() - header.pointsize) {
+            utility::LogWarning("PCD point layout is too large.");
+            return false;
         }
+        field.offset = header.pointsize;
+        field.count_offset = header.elementnum;
+        header.pointsize += static_cast<int>(bytes);
+        header.elementnum += field.count;
     }
-    header.has_points = (has_x && has_y && has_z);
-    header.has_normals = (has_normal_x && has_normal_y && has_normal_z);
-    header.has_colors = (has_rgb || has_rgba);
-    if (!header.has_points) {
+    if (!names.count("x") || !names.count("y") || !names.count("z")) {
+        utility::LogWarning("PCD position fields must include x, y, and z.");
+        return false;
+    }
+
+    const auto normals = names.count("normal_x") + names.count("normal_y") +
+                         names.count("normal_z");
+    if (normals != 0 && normals != 3) {
         utility::LogWarning(
-                "[CheckHeader] Fields for point data are not complete.");
+                "PCD normal fields must include normal_x, normal_y, and "
+                "normal_z.");
         return false;
     }
-    const bool has_any_normals = has_normal_x || has_normal_y || has_normal_z;
-    if (has_any_normals && !header.has_normals) {
-        utility::LogWarning(
-                "[CheckHeader] PCD normal fields must include normal_x, "
-                "normal_y, and normal_z.");
-        return false;
-    }
-    if (!CheckPCDFieldLayout(header)) {
-        utility::LogWarning("[CheckHeader] PCD field layout is invalid.");
-        return false;
-    }
+    header.has_normals = normals == 3;
+    header.has_colors = names.count("rgb") || names.count("rgba");
+
+    // PCL uses "_" for padding. Preserve its offsets but never decode it.
+    header.fields.erase(
+            std::remove_if(
+                    header.fields.begin(), header.fields.end(),
+                    [](const PCLPointField &f) { return f.name == "_"; }),
+            header.fields.end());
     return true;
 }
+
+}  // namespace
 
 bool ReadPCDHeader(FILE *file, PCDHeader &header) {
     char line_buffer[DEFAULT_IO_BUFFER_SIZE];
-    size_t specified_channel_count = 0;
-
-    while (fgets(line_buffer, DEFAULT_IO_BUFFER_SIZE, file)) {
-        std::string line(line_buffer);
-        if (line == "") {
+    while (fgets(line_buffer, sizeof(line_buffer), file)) {
+        const auto tokens = utility::SplitString(line_buffer, "\t\r\n ");
+        if (tokens.empty() || tokens[0][0] == '#') {
             continue;
         }
-        std::vector<std::string> st = utility::SplitString(line, "\t\r\n ");
-        std::stringstream sstream(line);
-        sstream.imbue(std::locale::classic());
-        std::string line_type;
-        sstream >> line_type;
-        if (line_type.substr(0, 1) == "#") {
-        } else if (line_type.substr(0, 7) == "VERSION") {
-            if (st.size() >= 2) {
-                header.version = st[1];
+        const auto &key = tokens[0];
+        if (key == "VERSION" && tokens.size() >= 2) {
+            header.version = tokens[1];
+        } else if (key == "FIELDS" || key == "COLUMNS") {
+            header.fields.assign(tokens.size() - 1, PCLPointField{});
+            for (std::size_t i = 0; i < header.fields.size(); ++i) {
+                header.fields[i].name = tokens[i + 1];
             }
-        } else if (line_type.substr(0, 6) == "FIELDS" ||
-                   line_type.substr(0, 7) == "COLUMNS") {
-            specified_channel_count = st.size() - 1;
-            if (specified_channel_count == 0) {
-                utility::LogWarning("[ReadPCDHeader] Bad PCD file format.");
+        } else if (key == "SIZE" || key == "TYPE" || key == "COUNT") {
+            if (tokens.size() != header.fields.size() + 1) {
                 return false;
             }
-            header.fields.resize(specified_channel_count);
-            int count_offset = 0, offset = 0;
-            for (size_t i = 0; i < specified_channel_count;
-                 i++, count_offset += 1, offset += 4) {
-                header.fields[i].name = st[i + 1];
-                header.fields[i].size = 4;
-                header.fields[i].type = 'F';
-                header.fields[i].count = 1;
-                header.fields[i].count_offset = count_offset;
-                header.fields[i].offset = offset;
-            }
-            header.elementnum = count_offset;
-            header.pointsize = offset;
-        } else if (line_type.substr(0, 4) == "SIZE") {
-            if (specified_channel_count != st.size() - 1) {
-                utility::LogWarning("[ReadPCDHeader] Bad PCD file format.");
-                return false;
-            }
-            int offset = 0, col_type = 0;
-            for (size_t i = 0; i < specified_channel_count;
-                 i++, offset += col_type) {
-                sstream >> col_type;
-                header.fields[i].size = col_type;
-                header.fields[i].offset = offset;
-            }
-            header.pointsize = offset;
-        } else if (line_type.substr(0, 4) == "TYPE") {
-            if (specified_channel_count != st.size() - 1) {
-                utility::LogWarning("[ReadPCDHeader] Bad PCD file format.");
-                return false;
-            }
-            for (size_t i = 0; i < specified_channel_count; i++) {
-                header.fields[i].type = st[i + 1].c_str()[0];
-            }
-        } else if (line_type.substr(0, 5) == "COUNT") {
-            if (specified_channel_count != st.size() - 1) {
-                utility::LogWarning("[ReadPCDHeader] Bad PCD file format.");
-                return false;
-            }
-            int count_offset = 0, offset = 0, col_count = 0;
-            for (size_t i = 0; i < specified_channel_count; i++) {
-                sstream >> col_count;
-                header.fields[i].count = col_count;
-                header.fields[i].count_offset = count_offset;
-                header.fields[i].offset = offset;
-                count_offset += col_count;
-                offset += col_count * header.fields[i].size;
-            }
-            header.elementnum = count_offset;
-            header.pointsize = offset;
-        } else if (line_type.substr(0, 5) == "WIDTH") {
-            sstream >> header.width;
-        } else if (line_type.substr(0, 6) == "HEIGHT") {
-            sstream >> header.height;
-            header.points = header.width * header.height;
-        } else if (line_type.substr(0, 9) == "VIEWPOINT") {
-            if (st.size() >= 2) {
-                header.viewpoint = st[1];
-            }
-        } else if (line_type.substr(0, 6) == "POINTS") {
-            sstream >> header.points;
-        } else if (line_type.substr(0, 4) == "DATA") {
-            header.datatype = PCD_DATA_ASCII;
-            if (st.size() >= 2) {
-                if (st[1].substr(0, 17) == "binary_compressed") {
-                    header.datatype = PCD_DATA_BINARY_COMPRESSED;
-                } else if (st[1].substr(0, 6) == "binary") {
-                    header.datatype = PCD_DATA_BINARY;
+            for (std::size_t i = 0; i < header.fields.size(); ++i) {
+                auto &field = header.fields[i];
+                if (key == "TYPE") {
+                    if (tokens[i + 1].size() != 1) {
+                        return false;
+                    }
+                    field.type = tokens[i + 1][0];
+                } else if (!ParsePositiveInt(
+                                   tokens[i + 1],
+                                   key == "SIZE" ? field.size : field.count)) {
+                    return false;
                 }
             }
-            break;
+        } else if (key == "WIDTH" || key == "HEIGHT" || key == "POINTS") {
+            int value;
+            if (tokens.size() < 2 || !ParsePositiveInt(tokens[1], value)) {
+                return false;
+            }
+            if (key == "WIDTH") {
+                header.width = value;
+            } else if (key == "HEIGHT") {
+                header.height = value;
+            } else {
+                header.points = value;
+            }
+        } else if (key == "DATA") {
+            if (tokens.size() < 2) {
+                return false;
+            }
+            if (tokens[1] == "binary_compressed") {
+                header.datatype = PCDDataType::BINARY_COMPRESSED;
+            } else if (tokens[1] == "binary") {
+                header.datatype = PCDDataType::BINARY;
+            } else if (tokens[1] != "ascii") {
+                return false;
+            }
+
+            if (header.points == 0) {
+                const auto points =
+                        static_cast<std::int64_t>(header.width) * header.height;
+                if (points <= 0 || points > std::numeric_limits<int>::max()) {
+                    return false;
+                }
+                header.points = static_cast<int>(points);
+            }
+            return InitializeLayout(header);
         }
     }
-    if (!CheckHeader(header)) {
-        return false;
-    }
-    return true;
+    return false;
 }
+
+std::unique_ptr<char[]> ReadCompressedPCDData(
+        FILE *file,
+        const PCDHeader &header,
+        utility::CountingProgressReporter &reporter) {
+    reporter.SetTotal(100);
+    reporter.Update(1);
+    std::uint32_t sizes[2];
+    if (fread(sizes, sizeof(sizes), 1, file) != 1) {
+        utility::LogWarning("Failed to read PCD compressed block sizes.");
+        return nullptr;
+    }
+    const auto compressed_size = sizes[0];
+    const auto uncompressed_size = sizes[1];
+    const auto expected_size =
+            static_cast<std::uint64_t>(header.pointsize) * header.points;
+    if (compressed_size == 0 || uncompressed_size != expected_size) {
+        utility::LogWarning("PCD compressed block size does not match header.");
+        return nullptr;
+    }
+
+    std::unique_ptr<char[]> compressed(new char[compressed_size]);
+    reporter.Update(10);
+    if (fread(compressed.get(), 1, compressed_size, file) != compressed_size) {
+        utility::LogWarning("Failed to read PCD compressed block.");
+        return nullptr;
+    }
+
+    std::unique_ptr<char[]> buffer(new char[uncompressed_size]);
+    reporter.Update(20);
+    if (lzf_decompress(compressed.get(), compressed_size, buffer.get(),
+                       uncompressed_size) != uncompressed_size) {
+        utility::LogWarning("Failed to decompress PCD block.");
+        return nullptr;
+    }
+    return buffer;
+}
+
+}  // namespace pcd
+}  // namespace io
+
+namespace {
+using namespace io;
+using namespace io::pcd;
 
 double UnpackBinaryPCDElement(const char *data_ptr,
                               const char type,
@@ -363,24 +305,26 @@ bool ReadPCDData(FILE *file,
                  const PCDHeader &header,
                  geometry::PointCloud &pointcloud,
                  const ReadPointCloudOption &params) {
-    // The header should have been checked
-    if (header.has_points) {
-        pointcloud.points_.resize(header.points);
-    } else {
-        utility::LogWarning(
-                "[ReadPCDData] Fields for point data are not complete.");
-        return false;
+    utility::CountingProgressReporter reporter(params.update_progress);
+    reporter.SetTotal(header.points);
+    std::unique_ptr<char[]> decompressed;
+    if (header.datatype == PCDDataType::BINARY_COMPRESSED) {
+        decompressed = ReadCompressedPCDData(file, header, reporter);
+        if (!decompressed) {
+            pointcloud.Clear();
+            return false;
+        }
     }
+
+    pointcloud.points_.resize(header.points);
     if (header.has_normals) {
         pointcloud.normals_.resize(header.points);
     }
     if (header.has_colors) {
         pointcloud.colors_.resize(header.points);
     }
-    utility::CountingProgressReporter reporter(params.update_progress);
-    reporter.SetTotal(header.points);
 
-    if (header.datatype == PCD_DATA_ASCII) {
+    if (header.datatype == PCDDataType::ASCII) {
         char line_buffer[DEFAULT_IO_BUFFER_SIZE];
         int idx = 0;
         while (fgets(line_buffer, DEFAULT_IO_BUFFER_SIZE, file) &&
@@ -428,7 +372,7 @@ bool ReadPCDData(FILE *file,
                 reporter.Update(idx);
             }
         }
-    } else if (header.datatype == PCD_DATA_BINARY) {
+    } else if (header.datatype == PCDDataType::BINARY) {
         std::unique_ptr<char[]> buffer(new char[header.pointsize]);
         for (int i = 0; i < header.points; i++) {
             if (fread(buffer.get(), header.pointsize, 1, file) != 1) {
@@ -472,108 +416,47 @@ bool ReadPCDData(FILE *file,
                 reporter.Update(i);
             }
         }
-    } else if (header.datatype == PCD_DATA_BINARY_COMPRESSED) {
-        double reporter_total = 100.0;
-        reporter.SetTotal(int(reporter_total));
-        reporter.Update(int(reporter_total * 0.01));
-        std::uint32_t compressed_size;
-        std::uint32_t uncompressed_size;
-        if (fread(&compressed_size, sizeof(compressed_size), 1, file) != 1) {
-            utility::LogWarning("[ReadPCDData] Failed to read data record.");
-            pointcloud.Clear();
-            return false;
-        }
-        if (fread(&uncompressed_size, sizeof(uncompressed_size), 1, file) !=
-            1) {
-            utility::LogWarning("[ReadPCDData] Failed to read data record.");
-            pointcloud.Clear();
-            return false;
-        }
-        utility::LogDebug(
-                "PCD data with {:d} compressed size, and {:d} uncompressed "
-                "size.",
-                compressed_size, uncompressed_size);
-        const std::uint64_t expected_uncompressed_size =
-                static_cast<std::uint64_t>(header.pointsize) *
-                static_cast<std::uint64_t>(header.points);
-        if (expected_uncompressed_size != uncompressed_size) {
-            utility::LogWarning(
-                    "[ReadPCDData] Uncompressed size {} does not match the "
-                    "expected size {}.",
-                    uncompressed_size, expected_uncompressed_size);
-            pointcloud.Clear();
-            return false;
-        }
-        std::unique_ptr<char[]> buffer_compressed(new char[compressed_size]);
-        reporter.Update(int(reporter_total * .1));
-        if (fread(buffer_compressed.get(), 1, compressed_size, file) !=
-            compressed_size) {
-            utility::LogWarning("[ReadPCDData] Failed to read data record.");
-            pointcloud.Clear();
-            return false;
-        }
-        std::unique_ptr<char[]> buffer(new char[uncompressed_size]);
-        reporter.Update(int(reporter_total * .2));
-        if (lzf_decompress(buffer_compressed.get(),
-                           (unsigned int)compressed_size, buffer.get(),
-                           (unsigned int)uncompressed_size) !=
-            uncompressed_size) {
-            utility::LogWarning("[ReadPCDData] Uncompression failed.");
-            pointcloud.Clear();
-            return false;
-        }
+    } else if (header.datatype == PCDDataType::BINARY_COMPRESSED) {
+        const auto points = static_cast<std::size_t>(header.points);
         for (const auto &field : header.fields) {
-            const std::size_t field_size =
-                    static_cast<std::size_t>(field.size) *
-                    static_cast<std::size_t>(field.count);
-            const char *base_ptr =
-                    buffer.get() +
-                    static_cast<std::size_t>(field.offset) *
-                            static_cast<std::size_t>(header.points);
-            double progress =
-                    double(base_ptr - buffer.get()) / uncompressed_size;
-            reporter.Update(int(reporter_total * (progress + .2)));
+            const auto field_size =
+                    static_cast<std::size_t>(field.size) * field.count;
+            const char *base_ptr = decompressed.get() + field.offset * points;
+            reporter.Update(20 + int(80.0 * field.offset / header.pointsize));
             if (field.name == "x") {
-                for (int i = 0; i < header.points; i++) {
+                for (std::size_t i = 0; i < points; ++i) {
                     pointcloud.points_[i](0) = UnpackBinaryPCDElement(
-                            base_ptr + static_cast<std::size_t>(i) * field_size,
-                            field.type, field.size);
+                            base_ptr + i * field_size, field.type, field.size);
                 }
             } else if (field.name == "y") {
-                for (int i = 0; i < header.points; i++) {
+                for (std::size_t i = 0; i < points; ++i) {
                     pointcloud.points_[i](1) = UnpackBinaryPCDElement(
-                            base_ptr + static_cast<std::size_t>(i) * field_size,
-                            field.type, field.size);
+                            base_ptr + i * field_size, field.type, field.size);
                 }
             } else if (field.name == "z") {
-                for (int i = 0; i < header.points; i++) {
+                for (std::size_t i = 0; i < points; ++i) {
                     pointcloud.points_[i](2) = UnpackBinaryPCDElement(
-                            base_ptr + static_cast<std::size_t>(i) * field_size,
-                            field.type, field.size);
+                            base_ptr + i * field_size, field.type, field.size);
                 }
             } else if (field.name == "normal_x") {
-                for (int i = 0; i < header.points; i++) {
+                for (std::size_t i = 0; i < points; ++i) {
                     pointcloud.normals_[i](0) = UnpackBinaryPCDElement(
-                            base_ptr + static_cast<std::size_t>(i) * field_size,
-                            field.type, field.size);
+                            base_ptr + i * field_size, field.type, field.size);
                 }
             } else if (field.name == "normal_y") {
-                for (int i = 0; i < header.points; i++) {
+                for (std::size_t i = 0; i < points; ++i) {
                     pointcloud.normals_[i](1) = UnpackBinaryPCDElement(
-                            base_ptr + static_cast<std::size_t>(i) * field_size,
-                            field.type, field.size);
+                            base_ptr + i * field_size, field.type, field.size);
                 }
             } else if (field.name == "normal_z") {
-                for (int i = 0; i < header.points; i++) {
+                for (std::size_t i = 0; i < points; ++i) {
                     pointcloud.normals_[i](2) = UnpackBinaryPCDElement(
-                            base_ptr + static_cast<std::size_t>(i) * field_size,
-                            field.type, field.size);
+                            base_ptr + i * field_size, field.type, field.size);
                 }
             } else if (field.name == "rgb" || field.name == "rgba") {
-                for (int i = 0; i < header.points; i++) {
+                for (std::size_t i = 0; i < points; ++i) {
                     pointcloud.colors_[i] = UnpackBinaryPCDColor(
-                            base_ptr + static_cast<std::size_t>(i) * field_size,
-                            field.type, field.size);
+                            base_ptr + i * field_size, field.type, field.size);
                 }
             }
         }
@@ -628,12 +511,12 @@ bool GenerateHeader(const geometry::PointCloud &pointcloud,
         header.pointsize += 4;
     }
     if (write_ascii) {
-        header.datatype = PCD_DATA_ASCII;
+        header.datatype = PCDDataType::ASCII;
     } else {
         if (compressed) {
-            header.datatype = PCD_DATA_BINARY_COMPRESSED;
+            header.datatype = PCDDataType::BINARY_COMPRESSED;
         } else {
-            header.datatype = PCD_DATA_BINARY;
+            header.datatype = PCDDataType::BINARY;
         }
     }
     return true;
@@ -669,13 +552,13 @@ bool WritePCDHeader(FILE *file, const PCDHeader &header) {
     fprintf(file, "POINTS %d\n", header.points);
 
     switch (header.datatype) {
-        case PCD_DATA_BINARY:
+        case PCDDataType::BINARY:
             fprintf(file, "DATA binary\n");
             break;
-        case PCD_DATA_BINARY_COMPRESSED:
+        case PCDDataType::BINARY_COMPRESSED:
             fprintf(file, "DATA binary_compressed\n");
             break;
-        case PCD_DATA_ASCII:
+        case PCDDataType::ASCII:
         default:
             fprintf(file, "DATA ascii\n");
             break;
@@ -702,7 +585,7 @@ bool WritePCDData(FILE *file,
     bool has_color = pointcloud.HasColors();
     utility::CountingProgressReporter reporter(params.update_progress);
     reporter.SetTotal(pointcloud.points_.size());
-    if (header.datatype == PCD_DATA_ASCII) {
+    if (header.datatype == PCDDataType::ASCII) {
         for (size_t i = 0; i < pointcloud.points_.size(); i++) {
             const auto &point = pointcloud.points_[i];
             fprintf(file, "%.10g %.10g %.10g", point(0), point(1), point(2));
@@ -719,7 +602,7 @@ bool WritePCDData(FILE *file,
                 reporter.Update(i);
             }
         }
-    } else if (header.datatype == PCD_DATA_BINARY) {
+    } else if (header.datatype == PCDDataType::BINARY) {
         std::unique_ptr<float[]> data(new float[header.elementnum]);
         for (size_t i = 0; i < pointcloud.points_.size(); i++) {
             const auto &point = pointcloud.points_[i];
@@ -744,7 +627,7 @@ bool WritePCDData(FILE *file,
                 reporter.Update(i);
             }
         }
-    } else if (header.datatype == PCD_DATA_BINARY_COMPRESSED) {
+    } else if (header.datatype == PCDDataType::BINARY_COMPRESSED) {
         double report_total = double(pointcloud.points_.size() * 2);
         // 0%-50% packing into buffer
         // 50%-75% compressing buffer
@@ -828,8 +711,7 @@ bool ReadPointCloudFromPCD(const std::string &filename,
                           field.type, field.size, field.count, field.offset);
     }
     utility::LogDebug("Compression method is {:d}.", (int)header.datatype);
-    utility::LogDebug("Points: {};  normals: {};  colors: {}",
-                      header.has_points ? "yes" : "no",
+    utility::LogDebug("Normals: {};  colors: {}",
                       header.has_normals ? "yes" : "no",
                       header.has_colors ? "yes" : "no");
     if (!ReadPCDData(file, header, pointcloud, params)) {
