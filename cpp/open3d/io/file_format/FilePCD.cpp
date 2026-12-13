@@ -144,13 +144,18 @@ bool ReadPCDHeader(FILE *file, PCDHeader &header) {
                 return false;
             }
 
+            const auto points =
+                    static_cast<std::int64_t>(header.width) * header.height;
             if (header.points == 0) {
-                const auto points =
-                        static_cast<std::int64_t>(header.width) * header.height;
                 if (points <= 0 || points > std::numeric_limits<int>::max()) {
                     return false;
                 }
                 header.points = static_cast<int>(points);
+            } else if (header.width > 0 && header.height > 0 &&
+                       points != header.points) {
+                utility::LogWarning(
+                        "PCD POINTS does not match WIDTH times HEIGHT.");
+                return false;
             }
             return InitializeLayout(header);
         }
