@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MIT
 // ----------------------------------------------------------------------------
 
-#if !defined(__CUDACC__)
+#if !defined(__CUDACC__) && !defined(__HIPCC__)
 #include <tbb/spin_mutex.h>
 #endif
 
@@ -38,7 +38,7 @@ OPEN3D_HOST_DEVICE OPEN3D_FORCE_INLINE void ComputeRigidAlignmentJacobian(
 }
 
 #ifndef OPEN3D_SKIP_FILL_IN_LS_MAIN
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 void FillInRigidAlignmentTermCUDA
 #else
 void FillInRigidAlignmentTermCPU
@@ -75,7 +75,7 @@ void FillInRigidAlignmentTermCPU
             static_cast<const float *>(Ri_normal_ps.GetDataPtr());
 // The mutexes below are compiled only for the host fallback; the SYCL path
 // uses its own work-group and global atomic reductions.
-#if !defined(__CUDACC__)
+#if !defined(__CUDACC__) && !defined(__HIPCC__)
     tbb::spin_mutex fill_alignment_mutex;
     tbb::profiling::set_name(fill_alignment_mutex,
                              "FillInRigidAlignmentTermCPU");
@@ -101,7 +101,7 @@ void FillInRigidAlignmentTermCPU
                 ComputeRigidAlignmentJacobian(q_prime, normal_p_prime, J_ij);
 
         // Not optimized; Switch to reduction if necessary.
-#if defined(BUILD_CUDA_MODULE) && defined(__CUDACC__)
+#if defined(BUILD_CUDA_MODULE) && (defined(__CUDACC__) || defined(__HIPCC__))
                 for (int i_local = 0; i_local < 12; ++i_local) {
                     for (int j_local = 0; j_local < 12; ++j_local) {
                         atomicAdd(&AtA_local_ptr[i_local * 12 + j_local],
@@ -153,7 +153,7 @@ void FillInRigidAlignmentTermCPU
     Atb.IndexSet({indices}, Atb_sub + Atb_local.View({12, 1}));
 }
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 void FillInSLACAlignmentTermCUDA
 #else
 void FillInSLACAlignmentTermCPU
@@ -208,7 +208,7 @@ void FillInSLACAlignmentTermCPU
     const float *cgrid_ratio_qs_ptr =
             static_cast<const float *>(cgrid_ratio_qs.GetDataPtr());
 
-#if !defined(__CUDACC__)
+#if !defined(__CUDACC__) && !defined(__HIPCC__)
     tbb::spin_mutex fill_alignment_mutex;
     tbb::profiling::set_name(fill_alignment_mutex,
                              "FillInSLACAlignmentTermCPU");
@@ -283,7 +283,7 @@ void FillInSLACAlignmentTermCPU
                 }
 
         // Not optimized; Switch to reduction if necessary.
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
                 for (int ki = 0; ki < 60; ++ki) {
                     for (int kj = 0; kj < 60; ++kj) {
                         float AtA_ij = J[ki] * J[kj];
@@ -311,7 +311,7 @@ void FillInSLACAlignmentTermCPU
 #undef LOCAL_LAMBDA_CAPTURE
 }
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 void FillInSLACRegularizerTermCUDA
 #else
 void FillInSLACRegularizerTermCPU
@@ -346,7 +346,7 @@ void FillInSLACRegularizerTermCPU
     const float *positions_curr_ptr =
             static_cast<const float *>(positions_curr.GetDataPtr());
 
-#if !defined(__CUDACC__)
+#if !defined(__CUDACC__) && !defined(__HIPCC__)
     tbb::spin_mutex fill_alignment_mutex;
     tbb::profiling::set_name(fill_alignment_mutex,
                              "FillInSLACRegularizerTermCPU");
@@ -460,7 +460,7 @@ void FillInSLACRegularizerTermCPU
                         int offset_idx_i = 3 * idx_i + 6 * n_frags;
                         int offset_idx_k = 3 * idx_k + 6 * n_frags;
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
                         // Update residual
                         atomicAdd(residual_ptr,
                                   weight * (local_r[0] * local_r[0] +

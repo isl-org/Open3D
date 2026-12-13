@@ -30,7 +30,7 @@ namespace geometry {
 namespace kernel {
 namespace pointcloud {
 
-#ifndef __CUDACC__
+#if !defined(__CUDACC__) && !defined(__HIPCC__)
 using std::abs;
 using std::max;
 using std::min;
@@ -39,7 +39,7 @@ using std::sqrt;
 
 #ifndef OPEN3D_SKIP_POINTCLOUD_MAIN
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 void UnprojectCUDA
 #elif defined(SYCL_LANGUAGE_VERSION)
 void UnprojectSYCL
@@ -80,7 +80,7 @@ void UnprojectCPU
     }
 
     // Counter
-#if defined(__CUDACC__) || defined(SYCL_LANGUAGE_VERSION)
+#if defined(__CUDACC__) || defined(__HIPCC__) || defined(SYCL_LANGUAGE_VERSION)
     core::Tensor count(std::vector<int>{0}, {}, core::Int32, depth.GetDevice());
     int* count_ptr = count.GetDataPtr<int>();
 #else
@@ -127,13 +127,13 @@ void UnprojectCPU
                     }
                 });
     });
-#if defined(__CUDACC__) || defined(SYCL_LANGUAGE_VERSION)
+#if defined(__CUDACC__) || defined(__HIPCC__) || defined(SYCL_LANGUAGE_VERSION)
     int total_pts_count = count.Item<int>();
 #else
     int total_pts_count = (*count_ptr).load();
 #endif
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(__HIPCC__)
     core::cuda::Synchronize();
 #endif
     points = points.Slice(0, 0, total_pts_count);
@@ -143,7 +143,7 @@ void UnprojectCPU
     }
 }
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 void GetPointMaskWithinAABBCUDA
 #elif defined(SYCL_LANGUAGE_VERSION)
 void GetPointMaskWithinAABBSYCL
@@ -179,7 +179,7 @@ void GetPointMaskWithinAABBCPU
     });
 }
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 void GetPointMaskWithinOBBCUDA
 #elif defined(SYCL_LANGUAGE_VERSION)
 void GetPointMaskWithinOBBSYCL
@@ -225,7 +225,7 @@ void GetPointMaskWithinOBBCPU
     });
 }
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 void NormalizeNormalsCUDA
 #elif defined(SYCL_LANGUAGE_VERSION)
 void NormalizeNormalsSYCL
@@ -258,7 +258,7 @@ void NormalizeNormalsCPU
     });
 }
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 void OrientNormalsToAlignWithDirectionCUDA
 #elif defined(SYCL_LANGUAGE_VERSION)
 void OrientNormalsToAlignWithDirectionSYCL
@@ -294,7 +294,7 @@ void OrientNormalsToAlignWithDirectionCPU
     });
 }
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 void OrientNormalsTowardsCameraLocationCUDA
 #elif defined(SYCL_LANGUAGE_VERSION)
 void OrientNormalsTowardsCameraLocationSYCL
@@ -440,7 +440,7 @@ OPEN3D_HOST_DEVICE bool IsBoundaryPoints(const scalar_t* angles,
 
 #ifndef OPEN3D_SKIP_POINTCLOUD_MAIN
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 void ComputeBoundaryPointsCUDA
 #elif defined(SYCL_LANGUAGE_VERSION)
 void ComputeBoundaryPointsSYCL
@@ -585,7 +585,7 @@ OPEN3D_HOST_DEVICE void EstimatePointWiseRobustNormalizedCovarianceKernel(
     covariance_ptr[7] = covariance_ptr[5];
 }
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 void EstimateCovariancesUsingHybridSearchCUDA
 #elif defined(SYCL_LANGUAGE_VERSION)
 void EstimateCovariancesUsingHybridSearchSYCL
@@ -637,7 +637,7 @@ void EstimateCovariancesUsingHybridSearchCPU
     core::cuda::Synchronize(points.GetDevice());
 }
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 void EstimateCovariancesUsingRadiusSearchCUDA
 #elif defined(SYCL_LANGUAGE_VERSION)
 void EstimateCovariancesUsingRadiusSearchSYCL
@@ -688,7 +688,7 @@ void EstimateCovariancesUsingRadiusSearchCPU
     core::cuda::Synchronize(points.GetDevice());
 }
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 void EstimateCovariancesUsingKNNSearchCUDA
 #elif defined(SYCL_LANGUAGE_VERSION)
 void EstimateCovariancesUsingKNNSearchSYCL
@@ -1008,7 +1008,7 @@ OPEN3D_HOST_DEVICE void EstimatePointWiseNormalsWithFastEigen3x3(
     }
 }
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 void EstimateNormalsFromCovariancesCUDA
 #elif defined(SYCL_LANGUAGE_VERSION)
 void EstimateNormalsFromCovariancesSYCL
@@ -1166,7 +1166,7 @@ OPEN3D_HOST_DEVICE void EstimatePointWiseColorGradientKernel(
 
 #ifndef OPEN3D_SKIP_POINTCLOUD_MAIN
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 void EstimateColorGradientsUsingHybridSearchCUDA
 #elif defined(SYCL_LANGUAGE_VERSION)
 void EstimateColorGradientsUsingHybridSearchSYCL
@@ -1220,7 +1220,7 @@ void EstimateColorGradientsUsingHybridSearchCPU
     core::cuda::Synchronize(points.GetDevice());
 }
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 void EstimateColorGradientsUsingKNNSearchCUDA
 #elif defined(SYCL_LANGUAGE_VERSION)
 void EstimateColorGradientsUsingKNNSearchSYCL
@@ -1277,7 +1277,7 @@ void EstimateColorGradientsUsingKNNSearchCPU
     core::cuda::Synchronize(points.GetDevice());
 }
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 void EstimateColorGradientsUsingRadiusSearchCUDA
 #elif defined(SYCL_LANGUAGE_VERSION)
 void EstimateColorGradientsUsingRadiusSearchSYCL
@@ -1407,7 +1407,7 @@ void ApplyLaplacianPass(const core::Tensor& points,
 
 }  // namespace
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 void SmoothLaplacianCUDA
 #elif defined(SYCL_LANGUAGE_VERSION)
 void SmoothLaplacianSYCL
@@ -1445,7 +1445,7 @@ void SmoothLaplacianCPU
     smoothed_points = current;
 }
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 void SmoothTaubinCUDA
 #elif defined(SYCL_LANGUAGE_VERSION)
 void SmoothTaubinSYCL
@@ -1494,7 +1494,7 @@ void SmoothTaubinCPU
     smoothed_points = current;
 }
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 void SmoothMLSCUDA
 #elif defined(SYCL_LANGUAGE_VERSION)
 void SmoothMLSSYCL
@@ -1656,7 +1656,7 @@ void SmoothMLSCPU
     });
 }
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 void SmoothBilateralCUDA
 #elif defined(SYCL_LANGUAGE_VERSION)
 void SmoothBilateralSYCL

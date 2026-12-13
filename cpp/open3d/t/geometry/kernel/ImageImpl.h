@@ -20,12 +20,12 @@ namespace geometry {
 namespace kernel {
 namespace image {
 
-#ifndef __CUDACC__
+#if !defined(__CUDACC__) && !defined(__HIPCC__)
 using std::isinf;
 using std::isnan;
 #endif
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 void ToCUDA
 #elif defined(SYCL_LANGUAGE_VERSION)
 void ToSYCL
@@ -84,7 +84,7 @@ void ToCPU
 #undef LINEAR_SATURATE
 }
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 void ClipTransformCUDA
 #elif defined(SYCL_LANGUAGE_VERSION)
 void ClipTransformSYCL
@@ -122,7 +122,7 @@ void ClipTransformCPU
 
 // Reimplementation of the reference:
 // https://github.com/mp3guy/ICPCUDA/blob/master/Cuda/pyrdown.cu#L41
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 void PyrDownDepthCUDA
 #elif defined(SYCL_LANGUAGE_VERSION)
 void PyrDownDepthSYCL
@@ -149,7 +149,7 @@ void PyrDownDepthCPU
     const int gkernel_size_2 = gkernel_size / 2;
     const float gweights[3] = {0.375f, 0.25f, 0.0625f};
 
-#ifndef __CUDACC__
+#if !defined(__CUDACC__) && !defined(__HIPCC__)
     using std::abs;
     using std::max;
     using std::min;
@@ -425,7 +425,7 @@ void ResizeNearestSYCL(const core::Tensor& src,
 }
 #endif
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 void CreateVertexMapCUDA
 #elif defined(SYCL_LANGUAGE_VERSION)
 void CreateVertexMapSYCL
@@ -445,7 +445,7 @@ void CreateVertexMapCPU
     int64_t cols = src.GetShape(1);
     int64_t n = rows * cols;
 
-#ifndef __CUDACC__
+#if !defined(__CUDACC__) && !defined(__HIPCC__)
     using std::isinf;
     using std::isnan;
 #endif
@@ -474,7 +474,7 @@ void CreateVertexMapCPU
                 }
             });
 }
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 void CreateNormalMapCUDA
 #elif defined(SYCL_LANGUAGE_VERSION)
 void CreateNormalMapSYCL
@@ -541,7 +541,7 @@ void CreateNormalMapCPU
             });
 }
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 void ColorizeDepthCUDA
 #elif defined(SYCL_LANGUAGE_VERSION)
 void ColorizeDepthSYCL
