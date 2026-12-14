@@ -264,7 +264,7 @@ Returns:
                  "'A Density-Based Algorithm for Discovering Clusters in Large "
                  "Spatial Databases with Noise', 1996. Returns a list of point "
                  "labels, -1 indicates noise according to the algorithm.",
-                 "eps"_a, "min_points"_a, "print_progress"_a = false,
+                 "eps"_a, "min_points"_a, py::arg("print_progress") = false,
                  py::arg("precompute_neighbors") = true)
             .def("segment_plane", &PointCloud::SegmentPlane,
                  "Segments a plane in the point cloud using the RANSAC "
