@@ -1,5 +1,6 @@
 ## Main
 -   Correct the reflection case when fitting a rigid transform in the RGB-D reconstruction example.
+-   Validate PCD headers and compressed data in both point cloud readers, and preserve tensor normal dtypes (PR #7647).
 -   Add shared-device Vulkan Gaussian-splat rendering and update Filament integration for offscreen and interactive rendering.
 -   Reduce the installed size of the Open3D wheel: Open3D-ML Python dependencies are now an optional extra (`pip install open3d[ml]`, ~335 MB smaller for core-only installs) and `open3d.ml` submodules are imported lazily. `BUNDLE_OPEN3D_ML` now defaults to ON when ML ops are built and `OPEN3D_ML_ROOT` is set, and Windows wheels bundle Open3D-ML too (PR #7540).
 -   Add symmetric ICP registration to the legacy and Tensor pipelines (PR #7276).
