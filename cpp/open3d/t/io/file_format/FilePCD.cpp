@@ -5,13 +5,17 @@
 // SPDX-License-Identifier: MIT
 // ----------------------------------------------------------------------------
 
+#include "open3d/io/file_format/FilePCD.h"
+
 #include <liblzf/lzf.h>
 
 #include <cinttypes>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <sstream>
+#include <locale>
+#include <unordered_map>
 
 #include "open3d/core/Dtype.h"
 #include "open3d/core/ParallelFor.h"
@@ -32,50 +36,19 @@ namespace open3d {
 namespace t {
 namespace io {
 
-enum class PCDDataType { ASCII = 0, BINARY = 1, BINARY_COMPRESSED = 2 };
+using open3d::io::pcd::PCDDataType;
+using open3d::io::pcd::PCDHeader;
+using open3d::io::pcd::PCLPointField;
 
-struct PCLPointField {
-public:
-    std::string name;
-    int size;
-    char type;
-    int count;
-    // helper variable
-    int count_offset = 0;
-    int offset = 0;
-};
-
-struct PCDHeader {
-public:
-    std::string version;
-    std::vector<PCLPointField> fields;
-    int width;
-    int height;
-    int points;
-    PCDDataType datatype;
-    std::string viewpoint;
-
-    // helper variables
-    int elementnum;
-    int pointsize;
-    std::unordered_map<std::string, bool> has_attr;
-    std::unordered_map<std::string, core::Dtype> attr_dtype;
+struct TensorPCDHeader : PCDHeader {
+    std::unordered_map<std::string, core::Dtype> field_dtypes;
 };
 
 struct ReadAttributePtr {
-    ReadAttributePtr(void *data_ptr = nullptr,
-                     const int row_idx = 0,
-                     const int row_length = 0,
-                     const int size = 0)
-        : data_ptr_(data_ptr),
-          row_idx_(row_idx),
-          row_length_(row_length),
-          size_(size) {}
-
     void *data_ptr_;
-    const int row_idx_;
-    const int row_length_;
-    const int size_;
+    core::Dtype dtype_;
+    int row_idx_;
+    int row_length_;
 };
 
 struct WriteAttributePtr {
@@ -90,220 +63,60 @@ struct WriteAttributePtr {
 };
 
 static core::Dtype GetDtypeFromPCDHeaderField(char type, int size) {
-    char type_uppercase = std::toupper(type, std::locale());
+    const char type_uppercase = std::toupper(type, std::locale());
     if (type_uppercase == 'I') {
-        if (size == 1) return core::Dtype::Int8;
-        if (size == 2) return core::Dtype::Int16;
-        if (size == 4) return core::Dtype::Int32;
-        if (size == 8)
-            return core::Dtype::Int64;
-        else
-            utility::LogError("Unsupported size {} for data type {}.", size,
-                              type);
+        if (size == 1) return core::Int8;
+        if (size == 2) return core::Int16;
+        if (size == 4) return core::Int32;
+        if (size == 8) return core::Int64;
     } else if (type_uppercase == 'U') {
-        if (size == 1) return core::Dtype::UInt8;
-        if (size == 2) return core::Dtype::UInt16;
-        if (size == 4) return core::Dtype::UInt32;
-        if (size == 8)
-            return core::Dtype::UInt64;
-        else
-            utility::LogError("Unsupported size {} for data type {}.", size,
-                              type);
+        if (size == 1) return core::UInt8;
+        if (size == 2) return core::UInt16;
+        if (size == 4) return core::UInt32;
+        if (size == 8) return core::UInt64;
     } else if (type_uppercase == 'F') {
-        if (size == 4) return core::Dtype::Float32;
-        if (size == 8)
-            return core::Dtype::Float64;
-        else
-            utility::LogError("Unsupported size {} for data type {}.", size,
-                              type);
-    } else {
-        utility::LogError("Unsupported data type {}.", type);
+        if (size == 4) return core::Float32;
+        if (size == 8) return core::Float64;
     }
+    return core::Undefined;
 }
 
-static bool InitializeHeader(PCDHeader &header) {
-    if (header.points <= 0 || header.pointsize <= 0) {
-        utility::LogWarning("[Write PCD] PCD has no data.");
-        return false;
-    }
-    if (header.fields.size() == 0 || header.pointsize <= 0) {
-        utility::LogWarning("[Write PCD] PCD has no fields.");
-        return false;
-    }
-    header.has_attr["positions"] = false;
-    header.has_attr["normals"] = false;
-    header.has_attr["colors"] = false;
-
-    std::unordered_set<std::string> known_field;
-    std::unordered_map<std::string, core::Dtype> field_dtype;
-
+// Each vector is stored in a single tensor, so its components need one dtype.
+static bool InitializeHeader(TensorPCDHeader &header) {
     for (const auto &field : header.fields) {
-        if (field.name == "x" || field.name == "y" || field.name == "z" ||
-            field.name == "normal_x" || field.name == "normal_y" ||
-            field.name == "normal_z" || field.name == "rgb" ||
-            field.name == "rgba") {
-            known_field.insert(field.name);
-            field_dtype[field.name] =
-                    GetDtypeFromPCDHeaderField(field.type, field.size);
-        } else {
-            header.has_attr[field.name] = true;
-            header.attr_dtype[field.name] =
-                    GetDtypeFromPCDHeaderField(field.type, field.size);
-        }
-    }
-
-    if (known_field.count("x") && known_field.count("y") &&
-        known_field.count("z")) {
-        if ((field_dtype["x"] == field_dtype["y"]) &&
-            (field_dtype["x"] == field_dtype["z"])) {
-            header.has_attr["positions"] = true;
-            header.attr_dtype["positions"] = field_dtype["x"];
-        } else {
+        if (field.name == "positions" || field.name == "normals" ||
+            field.name == "colors") {
             utility::LogWarning(
-                    "[Write PCD] Dtype for positions data are not "
-                    "same.");
+                    "PCD field '{}' conflicts with a point attribute.",
+                    field.name);
             return false;
         }
-    } else {
-        utility::LogWarning(
-                "[Write PCD] Fields for positions data are not "
-                "complete.");
+        const auto dtype = GetDtypeFromPCDHeaderField(field.type, field.size);
+        if (dtype == core::Undefined) {
+            utility::LogWarning("Unsupported PCD field type '{}' and size {}.",
+                                field.type, field.size);
+            return false;
+        }
+        header.field_dtypes.emplace(field.name, dtype);
+    }
+    const auto &types = header.field_dtypes;
+    if (types.at("x") != types.at("y") || types.at("x") != types.at("z")) {
+        utility::LogWarning("PCD position fields must have the same dtype.");
         return false;
     }
-
-    if (known_field.count("normal_x") && known_field.count("normal_y") &&
-        known_field.count("normal_z")) {
-        if ((field_dtype["normal_x"] == field_dtype["normal_y"]) &&
-            (field_dtype["normal_x"] == field_dtype["normal_z"])) {
-            header.has_attr["normals"] = true;
-            header.attr_dtype["normals"] = field_dtype["x"];
-        } else {
-            utility::LogWarning(
-                    "[InitializeHeader] Dtype for normals data are not same.");
-            return false;
-        }
-    }
-
-    if (known_field.count("rgb")) {
-        header.has_attr["colors"] = true;
-        header.attr_dtype["colors"] = field_dtype["rgb"];
-    } else if (known_field.count("rgba")) {
-        header.has_attr["colors"] = true;
-        header.attr_dtype["colors"] = field_dtype["rgba"];
+    if (header.has_normals && (types.at("normal_x") != types.at("normal_y") ||
+                               types.at("normal_x") != types.at("normal_z"))) {
+        utility::LogWarning("PCD normal fields must have the same dtype.");
+        return false;
     }
 
     return true;
 }
 
-static bool ReadPCDHeader(FILE *file, PCDHeader &header) {
-    char line_buffer[DEFAULT_IO_BUFFER_SIZE];
-    size_t specified_channel_count = 0;
-
-    while (fgets(line_buffer, DEFAULT_IO_BUFFER_SIZE, file)) {
-        std::string line(line_buffer);
-        if (line == "") {
-            continue;
-        }
-        std::vector<std::string> st = utility::SplitString(line, "\t\r\n ");
-        std::stringstream sstream(line);
-        sstream.imbue(std::locale::classic());
-        std::string line_type;
-        sstream >> line_type;
-        if (line_type.substr(0, 1) == "#") {
-        } else if (line_type.substr(0, 7) == "VERSION") {
-            if (st.size() >= 2) {
-                header.version = st[1];
-            }
-        } else if (line_type.substr(0, 6) == "FIELDS" ||
-                   line_type.substr(0, 7) == "COLUMNS") {
-            specified_channel_count = st.size() - 1;
-            if (specified_channel_count == 0) {
-                utility::LogWarning("[ReadPCDHeader] Bad PCD file format.");
-                return false;
-            }
-            header.fields.resize(specified_channel_count);
-            int count_offset = 0, offset = 0;
-            for (size_t i = 0; i < specified_channel_count;
-                 ++i, count_offset += 1, offset += 4) {
-                header.fields[i].name = st[i + 1];
-                header.fields[i].size = 4;
-                header.fields[i].type = 'F';
-                header.fields[i].count = 1;
-                header.fields[i].count_offset = count_offset;
-                header.fields[i].offset = offset;
-            }
-            header.elementnum = count_offset;
-            header.pointsize = offset;
-        } else if (line_type.substr(0, 4) == "SIZE") {
-            if (specified_channel_count != st.size() - 1) {
-                utility::LogWarning("[ReadPCDHeader] Bad PCD file format.");
-                return false;
-            }
-            int offset = 0, col_type = 0;
-            for (size_t i = 0; i < specified_channel_count;
-                 ++i, offset += col_type) {
-                sstream >> col_type;
-                header.fields[i].size = col_type;
-                header.fields[i].offset = offset;
-            }
-            header.pointsize = offset;
-        } else if (line_type.substr(0, 4) == "TYPE") {
-            if (specified_channel_count != st.size() - 1) {
-                utility::LogWarning("[ReadPCDHeader] Bad PCD file format.");
-                return false;
-            }
-            for (size_t i = 0; i < specified_channel_count; ++i) {
-                header.fields[i].type = st[i + 1].c_str()[0];
-            }
-        } else if (line_type.substr(0, 5) == "COUNT") {
-            if (specified_channel_count != st.size() - 1) {
-                utility::LogWarning("[ReadPCDHeader] Bad PCD file format.");
-                return false;
-            }
-            int count_offset = 0, offset = 0, col_count = 0;
-            for (size_t i = 0; i < specified_channel_count; ++i) {
-                sstream >> col_count;
-                header.fields[i].count = col_count;
-                header.fields[i].count_offset = count_offset;
-                header.fields[i].offset = offset;
-                count_offset += col_count;
-                offset += col_count * header.fields[i].size;
-            }
-            header.elementnum = count_offset;
-            header.pointsize = offset;
-        } else if (line_type.substr(0, 5) == "WIDTH") {
-            sstream >> header.width;
-        } else if (line_type.substr(0, 6) == "HEIGHT") {
-            sstream >> header.height;
-            header.points = header.width * header.height;
-        } else if (line_type.substr(0, 9) == "VIEWPOINT") {
-            if (st.size() >= 2) {
-                header.viewpoint = st[1];
-            }
-        } else if (line_type.substr(0, 6) == "POINTS") {
-            sstream >> header.points;
-        } else if (line_type.substr(0, 4) == "DATA") {
-            header.datatype = PCDDataType::ASCII;
-            if (st.size() >= 2) {
-                if (st[1].substr(0, 17) == "binary_compressed") {
-                    header.datatype = PCDDataType::BINARY_COMPRESSED;
-                } else if (st[1].substr(0, 6) == "binary") {
-                    header.datatype = PCDDataType::BINARY;
-                }
-            }
-            break;
-        }
-    }
-    if (!InitializeHeader(header)) {
-        return false;
-    }
-    return true;
-}
-
-static void ReadASCIIPCDColorsFromField(ReadAttributePtr &attr,
+static void ReadASCIIPCDColorsFromField(const ReadAttributePtr &attr,
                                         const PCLPointField &field,
                                         const char *data_ptr,
-                                        const int index) {
+                                        const std::int64_t index) {
     std::uint8_t *attr_data_ptr = static_cast<std::uint8_t *>(attr.data_ptr_) +
                                   index * attr.row_length_;
 
@@ -405,24 +218,21 @@ void UnpackASCIIPCDElement<std::uint64_t>(std::uint64_t &data,
     data = std::strtoul(data_ptr, &end, 0);
 }
 
-static void ReadASCIIPCDElementsFromField(ReadAttributePtr &attr,
-                                          const PCLPointField &field,
+static void ReadASCIIPCDElementsFromField(const ReadAttributePtr &attr,
                                           const char *data_ptr,
-                                          const int index) {
-    DISPATCH_DTYPE_TO_TEMPLATE(
-            GetDtypeFromPCDHeaderField(field.type, field.size), [&] {
-                scalar_t *attr_data_ptr =
-                        static_cast<scalar_t *>(attr.data_ptr_) +
-                        index * attr.row_length_ + attr.row_idx_;
+                                          const std::int64_t index) {
+    DISPATCH_DTYPE_TO_TEMPLATE(attr.dtype_, [&] {
+        scalar_t *attr_data_ptr = static_cast<scalar_t *>(attr.data_ptr_) +
+                                  index * attr.row_length_ + attr.row_idx_;
 
-                UnpackASCIIPCDElement<scalar_t>(attr_data_ptr[0], data_ptr);
-            });
+        UnpackASCIIPCDElement<scalar_t>(attr_data_ptr[0], data_ptr);
+    });
 }
 
-static void ReadBinaryPCDColorsFromField(ReadAttributePtr &attr,
+static void ReadBinaryPCDColorsFromField(const ReadAttributePtr &attr,
                                          const PCLPointField &field,
                                          const void *data_ptr,
-                                         const int index) {
+                                         const std::int64_t index) {
     std::uint8_t *attr_data_ptr = static_cast<std::uint8_t *>(attr.data_ptr_) +
                                   index * attr.row_length_;
 
@@ -441,92 +251,64 @@ static void ReadBinaryPCDColorsFromField(ReadAttributePtr &attr,
     }
 }
 
-static void ReadBinaryPCDElementsFromField(ReadAttributePtr &attr,
-                                           const PCLPointField &field,
+static void ReadBinaryPCDElementsFromField(const ReadAttributePtr &attr,
                                            const void *data_ptr,
-                                           const int index) {
-    DISPATCH_DTYPE_TO_TEMPLATE(
-            GetDtypeFromPCDHeaderField(field.type, field.size), [&] {
-                scalar_t *attr_data_ptr =
-                        static_cast<scalar_t *>(attr.data_ptr_) +
-                        index * attr.row_length_ + attr.row_idx_;
+                                           const std::int64_t index) {
+    DISPATCH_DTYPE_TO_TEMPLATE(attr.dtype_, [&] {
+        scalar_t *attr_data_ptr = static_cast<scalar_t *>(attr.data_ptr_) +
+                                  index * attr.row_length_ + attr.row_idx_;
 
-                std::memcpy(attr_data_ptr, data_ptr, sizeof(scalar_t));
-            });
+        std::memcpy(attr_data_ptr, data_ptr, sizeof(scalar_t));
+    });
 }
 
 static bool ReadPCDData(FILE *file,
-                        PCDHeader &header,
+                        const TensorPCDHeader &header,
                         t::geometry::PointCloud &pointcloud,
                         const ReadPointCloudOption &params) {
-    // The header should have been checked
     pointcloud.Clear();
-
-    std::unordered_map<std::string, ReadAttributePtr> map_field_to_attr_ptr;
-
-    if (header.has_attr["positions"]) {
-        pointcloud.SetPointPositions(core::Tensor::Empty(
-                {header.points, 3}, header.attr_dtype["positions"]));
-
-        void *data_ptr = pointcloud.GetPointPositions().GetDataPtr();
-        ReadAttributePtr position_x(data_ptr, 0, 3, header.points);
-        ReadAttributePtr position_y(data_ptr, 1, 3, header.points);
-        ReadAttributePtr position_z(data_ptr, 2, 3, header.points);
-
-        map_field_to_attr_ptr.emplace(std::string("x"), position_x);
-        map_field_to_attr_ptr.emplace(std::string("y"), position_y);
-        map_field_to_attr_ptr.emplace(std::string("z"), position_z);
-    } else {
-        utility::LogWarning(
-                "[ReadPCDData] Fields for point data are not complete.");
-        return false;
-    }
-    if (header.has_attr["normals"]) {
-        pointcloud.SetPointNormals(core::Tensor::Empty(
-                {header.points, 3}, header.attr_dtype["normals"]));
-
-        void *data_ptr = pointcloud.GetPointNormals().GetDataPtr();
-        ReadAttributePtr normal_x(data_ptr, 0, 3, header.points);
-        ReadAttributePtr normal_y(data_ptr, 1, 3, header.points);
-        ReadAttributePtr normal_z(data_ptr, 2, 3, header.points);
-
-        map_field_to_attr_ptr.emplace(std::string("normal_x"), normal_x);
-        map_field_to_attr_ptr.emplace(std::string("normal_y"), normal_y);
-        map_field_to_attr_ptr.emplace(std::string("normal_z"), normal_z);
-    }
-    if (header.has_attr["colors"]) {
-        // Colors stored in a PCD file is ALWAYS in UInt8 format.
-        // However it is stored as a single packed floating value.
-        pointcloud.SetPointColors(
-                core::Tensor::Empty({header.points, 3}, core::UInt8));
-
-        void *data_ptr = pointcloud.GetPointColors().GetDataPtr();
-        ReadAttributePtr colors(data_ptr, 0, 3, header.points);
-
-        map_field_to_attr_ptr.emplace(std::string("colors"), colors);
-    }
-
-    // PCLPointField
-    for (const auto &field : header.fields) {
-        if (header.has_attr[field.name] && field.name != "x" &&
-            field.name != "y" && field.name != "z" &&
-            field.name != "normal_x" && field.name != "normal_y" &&
-            field.name != "normal_z" && field.name != "rgb" &&
-            field.name != "rgba") {
-            pointcloud.SetPointAttr(
-                    field.name,
-                    core::Tensor::Empty({header.points, 1},
-                                        header.attr_dtype[field.name]));
-
-            void *data_ptr = pointcloud.GetPointAttr(field.name).GetDataPtr();
-            ReadAttributePtr attr(data_ptr, 0, 1, header.points);
-
-            map_field_to_attr_ptr.emplace(field.name, attr);
+    utility::CountingProgressReporter reporter(params.update_progress);
+    reporter.SetTotal(header.points);
+    std::unique_ptr<char[]> decompressed;
+    if (header.datatype == PCDDataType::BINARY_COMPRESSED) {
+        decompressed = ReadCompressedPCDData(file, header, reporter);
+        if (!decompressed) {
+            return false;
         }
     }
 
-    utility::CountingProgressReporter reporter(params.update_progress);
-    reporter.SetTotal(header.points);
+    std::unordered_map<std::string, ReadAttributePtr> destinations;
+    const auto add_vector = [&](const char *name, const char *x, const char *y,
+                                const char *z) {
+        const auto dtype = header.field_dtypes.at(x);
+        auto tensor = core::Tensor::Empty({header.points, 3}, dtype);
+        void *data = tensor.GetDataPtr();
+        pointcloud.SetPointAttr(name, tensor);
+        destinations.emplace(x, ReadAttributePtr{data, dtype, 0, 3});
+        destinations.emplace(y, ReadAttributePtr{data, dtype, 1, 3});
+        destinations.emplace(z, ReadAttributePtr{data, dtype, 2, 3});
+    };
+    add_vector("positions", "x", "y", "z");
+    if (header.has_normals) {
+        add_vector("normals", "normal_x", "normal_y", "normal_z");
+    }
+    if (header.has_colors) {
+        auto tensor = core::Tensor::Empty({header.points, 3}, core::UInt8);
+        pointcloud.SetPointColors(tensor);
+        const ReadAttributePtr colors{tensor.GetDataPtr(), core::UInt8, 0, 3};
+        destinations.emplace("rgb", colors);
+        destinations.emplace("rgba", colors);
+    }
+    for (const auto &field : header.fields) {
+        if (destinations.count(field.name)) {
+            continue;
+        }
+        const auto dtype = header.field_dtypes.at(field.name);
+        auto tensor = core::Tensor::Empty({header.points, 1}, dtype);
+        pointcloud.SetPointAttr(field.name, tensor);
+        destinations.emplace(
+                field.name, ReadAttributePtr{tensor.GetDataPtr(), dtype, 0, 1});
+    }
 
     if (header.datatype == PCDDataType::ASCII) {
         char line_buffer[DEFAULT_IO_BUFFER_SIZE];
@@ -539,16 +321,14 @@ static bool ReadPCDData(FILE *file,
             if ((int)strs.size() < header.elementnum) {
                 continue;
             }
-            for (size_t i = 0; i < header.fields.size(); ++i) {
-                const auto &field = header.fields[i];
+            for (const auto &field : header.fields) {
+                const auto &attr = destinations.at(field.name);
                 if (field.name == "rgb" || field.name == "rgba") {
                     ReadASCIIPCDColorsFromField(
-                            map_field_to_attr_ptr["colors"], field,
-                            strs[field.count_offset].c_str(), idx);
+                            attr, field, strs[field.count_offset].c_str(), idx);
                 } else {
                     ReadASCIIPCDElementsFromField(
-                            map_field_to_attr_ptr[field.name], field,
-                            strs[field.count_offset].c_str(), idx);
+                            attr, strs[field.count_offset].c_str(), idx);
                 }
             }
             ++idx;
@@ -566,14 +346,13 @@ static bool ReadPCDData(FILE *file,
                 return false;
             }
             for (const auto &field : header.fields) {
+                const auto &attr = destinations.at(field.name);
                 if (field.name == "rgb" || field.name == "rgba") {
                     ReadBinaryPCDColorsFromField(
-                            map_field_to_attr_ptr["colors"], field,
-                            buffer.get() + field.offset, i);
+                            attr, field, buffer.get() + field.offset, i);
                 } else {
                     ReadBinaryPCDElementsFromField(
-                            map_field_to_attr_ptr[field.name], field,
-                            buffer.get() + field.offset, i);
+                            attr, buffer.get() + field.offset, i);
                 }
             }
             if (i % 1000 == 0) {
@@ -581,60 +360,22 @@ static bool ReadPCDData(FILE *file,
             }
         }
     } else if (header.datatype == PCDDataType::BINARY_COMPRESSED) {
-        double reporter_total = 100.0;
-        reporter.SetTotal(int(reporter_total));
-        reporter.Update(int(reporter_total * 0.01));
-        std::uint32_t compressed_size;
-        std::uint32_t uncompressed_size;
-        if (fread(&compressed_size, sizeof(compressed_size), 1, file) != 1) {
-            utility::LogWarning("[ReadPCDData] Failed to read data record.");
-            pointcloud.Clear();
-            return false;
-        }
-        if (fread(&uncompressed_size, sizeof(uncompressed_size), 1, file) !=
-            1) {
-            utility::LogWarning("[ReadPCDData] Failed to read data record.");
-            pointcloud.Clear();
-            return false;
-        }
-        utility::LogDebug(
-                "PCD data with {:d} compressed size, and {:d} uncompressed "
-                "size.",
-                compressed_size, uncompressed_size);
-        std::unique_ptr<char[]> buffer_compressed(new char[compressed_size]);
-        reporter.Update(int(reporter_total * .1));
-        if (fread(buffer_compressed.get(), 1, compressed_size, file) !=
-            compressed_size) {
-            utility::LogWarning("[ReadPCDData] Failed to read data record.");
-            pointcloud.Clear();
-            return false;
-        }
-        std::unique_ptr<char[]> buffer(new char[uncompressed_size]);
-        reporter.Update(int(reporter_total * .2));
-        if (lzf_decompress(buffer_compressed.get(),
-                           (unsigned int)compressed_size, buffer.get(),
-                           (unsigned int)uncompressed_size) !=
-            uncompressed_size) {
-            utility::LogWarning("[ReadPCDData] Uncompression failed.");
-            pointcloud.Clear();
-            return false;
-        }
+        const auto points = static_cast<std::size_t>(header.points);
         for (const auto &field : header.fields) {
-            const char *base_ptr = buffer.get() + field.offset * header.points;
-            double progress =
-                    double(base_ptr - buffer.get()) / uncompressed_size;
-            reporter.Update(int(reporter_total * (progress + .2)));
+            const auto field_size =
+                    static_cast<std::size_t>(field.size) * field.count;
+            const char *base_ptr = decompressed.get() + field.offset * points;
+            reporter.Update(20 + int(80.0 * field.offset / header.pointsize));
+            const auto &attr = destinations.at(field.name);
             if (field.name == "rgb" || field.name == "rgba") {
-                for (int i = 0; i < header.points; ++i) {
-                    ReadBinaryPCDColorsFromField(
-                            map_field_to_attr_ptr["colors"], field,
-                            base_ptr + i * field.size * field.count, i);
+                for (std::size_t i = 0; i < points; ++i) {
+                    ReadBinaryPCDColorsFromField(attr, field,
+                                                 base_ptr + i * field_size, i);
                 }
             } else {
-                for (int i = 0; i < header.points; ++i) {
+                for (std::size_t i = 0; i < points; ++i) {
                     ReadBinaryPCDElementsFromField(
-                            map_field_to_attr_ptr[field.name], field,
-                            base_ptr + i * field.size * field.count, i);
+                            attr, base_ptr + i * field_size, i);
                 }
             }
         }
@@ -720,7 +461,7 @@ static bool GenerateHeader(const t::geometry::PointCloud &pointcloud,
         field_normal_x.name = "normal_x";
         field_normal_x.count = 1;
         SetPCDHeaderFieldTypeAndSizeFromDtype(
-                pointcloud.GetPointPositions().GetDtype(), field_normal_x);
+                pointcloud.GetPointNormals().GetDtype(), field_normal_x);
         header.fields.push_back(field_normal_x);
 
         field_normal_y = field_normal_x;
@@ -1154,7 +895,7 @@ static bool WritePCDData(FILE *file,
 bool ReadPointCloudFromPCD(const std::string &filename,
                            t::geometry::PointCloud &pointcloud,
                            const ReadPointCloudOption &params) {
-    PCDHeader header;
+    TensorPCDHeader header;
     FILE *file = utility::filesystem::FOpen(filename.c_str(), "rb");
     if (file == NULL) {
         utility::LogWarning("Read PCD failed: unable to open file: {}",
@@ -1162,7 +903,7 @@ bool ReadPointCloudFromPCD(const std::string &filename,
         return false;
     }
 
-    if (!ReadPCDHeader(file, header)) {
+    if (!ReadPCDHeader(file, header) || !InitializeHeader(header)) {
         utility::LogWarning("Read PCD failed: unable to parse header.");
         fclose(file);
         return false;
@@ -1176,10 +917,9 @@ bool ReadPointCloudFromPCD(const std::string &filename,
                           field.type, field.size, field.count, field.offset);
     }
     utility::LogDebug("Compression method is {:d}.", (int)header.datatype);
-    utility::LogDebug("Points: {};  normals: {};  colors: {}",
-                      header.has_attr["positions"] ? "yes" : "no",
-                      header.has_attr["normals"] ? "yes" : "no",
-                      header.has_attr["colors"] ? "yes" : "no");
+    utility::LogDebug("Normals: {};  colors: {}",
+                      header.has_normals ? "yes" : "no",
+                      header.has_colors ? "yes" : "no");
     if (!ReadPCDData(file, header, pointcloud, params)) {
         utility::LogWarning("Read PCD failed: unable to read data.");
         fclose(file);
