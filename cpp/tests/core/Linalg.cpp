@@ -562,6 +562,17 @@ TEST_P(LinalgPermuteDevices, KernelOps) {
                                        output3x1.GetDataPtr<float>());
     auto Solve_Expected = A_3x3.Solve(B_3x1);
     EXPECT_TRUE(output3x1.AllClose(Solve_Expected));
+
+    // SVD Solver 3x3, double precision.
+    core::Tensor A_3x3_f64 =
+            core::Tensor::Init<double>({{4, 1, 0}, {1, 3, 0}, {0, 0, 2}});
+    core::Tensor B_3x1_f64 = core::Tensor::Init<double>({{1}, {3}, {6}});
+    core::Tensor output3x1_f64 =
+            core::Tensor::Empty({3, 1}, core::Float64, core::Device("CPU:0"));
+    core::linalg::kernel::solve_svd3x3(A_3x3_f64.GetDataPtr<double>(),
+                                       B_3x1_f64.GetDataPtr<double>(),
+                                       output3x1_f64.GetDataPtr<double>());
+    EXPECT_TRUE(output3x1_f64.AllClose(A_3x3_f64.Solve(B_3x1_f64)));
 }
 
 }  // namespace tests
