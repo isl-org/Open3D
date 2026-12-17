@@ -915,8 +915,8 @@ void VoxelizeCUDA(const cudaStream_t& stream,
 
         cub::DeviceScan::InclusiveSum(
                 inclusive_scan_temp.first, inclusive_scan_temp.second,
-                points_count.first, out_voxel_row_splits_tail,
-                num_valid_voxels, stream);
+                points_count.first, out_voxel_row_splits_tail, num_valid_voxels,
+                stream);
 
         inclusive_scan_temp = mem_temp.Alloc(inclusive_scan_temp.second);
         if (!get_temp_size) {
