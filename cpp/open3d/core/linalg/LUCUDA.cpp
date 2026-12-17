@@ -36,10 +36,10 @@ void LUCUDA(void* A_data,
                 dinfo);
 
         MemoryManager::Free(workspace, device);
-        MemoryManager::Free(dinfo, device);
 
         OPEN3D_CUSOLVER_CHECK_WITH_DINFO(getrf_status, "getrf failed in LUCUDA",
                                          dinfo, device);
+        MemoryManager::Free(dinfo, device);
     });
 }
 
