@@ -1,5 +1,4 @@
 ## Main
--   Use an epsilon comparison for the RANSAC fitness tie-break in `PointCloud::SegmentPlane`, so near-equal fitness values fall through to the inlier-RMSE comparison instead of requiring exact double equality (PR #7639) (issue #7256).
 -   Add shared-device Vulkan Gaussian-splat rendering and update Filament integration for offscreen and interactive rendering.
 -   Reduce the installed size of the Open3D wheel: Open3D-ML Python dependencies are now an optional extra (`pip install open3d[ml]`, ~335 MB smaller for core-only installs) and `open3d.ml` submodules are imported lazily. `BUNDLE_OPEN3D_ML` now defaults to ON when ML ops are built and `OPEN3D_ML_ROOT` is set, and Windows wheels bundle Open3D-ML too (PR #7540).
 -   Add symmetric ICP registration to the legacy and Tensor pipelines (PR #7276).
@@ -101,6 +100,7 @@
 -   Fix `TriangleMesh::SamplePointsPoissonDisk` performance by incrementally updating neighbor weights instead of recomputing them with additional KD-tree queries (issue #7449)
 -   Add `GetMenu` for MenuBase for easy menu item/submenu control. (PR #7295)
 
+-   Use an epsilon comparison for the RANSAC fitness tie-break in `PointCloud::SegmentPlane`, so near-equal fitness values fall through to the inlier-RMSE comparison instead of requiring exact double equality (PR #7639) (issue #7256).
 ## 0.13
 
 -   CUDA support 10.1 -> 11.0. Tensorflow 2.3.1 -> 2.4.1. PyTorch 1.6.0 -> 1.7.1 (PR #3049). This requires a custom PyTorch wheel from <https://github.com/isl-org/open3d_downloads/releases/tag/torch1.7.1> due to PyTorch issue #52663
