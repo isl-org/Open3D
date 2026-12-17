@@ -11,6 +11,7 @@
 
 #include <Eigen/Dense>
 #include <algorithm>
+#include <cmath>
 #include <iostream>
 #include <iterator>
 #include <numeric>
@@ -63,8 +64,15 @@ public:
     ~RANSACResult() {}
 
     bool IsBetterRANSACThan(const RANSACResult &other) {
-        return fitness_ > other.fitness_ || (fitness_ == other.fitness_ &&
-                                             inlier_rmse_ < other.inlier_rmse_);
+        // Treat fitness values that agree to within a small tolerance as
+        // a tie, so the inlier RMSE decides between them. Comparing two
+        // doubles with == only triggers the tie-break when the values are
+        // bit-identical, which is fragile once fitness is computed from
+        // floating-point quantities.
+        const double kFitnessEpsilon = 1e-8;
+        return fitness_ > other.fitness_ ||
+               (std::abs(fitness_ - other.fitness_) < kFitnessEpsilon &&
+                inlier_rmse_ < other.inlier_rmse_);
     }
 
 public:

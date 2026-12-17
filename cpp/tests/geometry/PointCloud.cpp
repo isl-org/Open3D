@@ -1410,6 +1410,43 @@ TEST(PointCloud, SegmentPlaneSpecialCase) {
     EXPECT_ANY_THROW(pcd.SegmentPlane(0.01, 3, 10, 1.5));
 }
 
+TEST(PointCloud, SegmentPlaneTieBreakPrefersLowerRMSE) {
+    // Two candidate planes tie on fitness (same inlier count) but differ
+    // in fit quality: the RANSAC result comparison must break the tie
+    // with the inlier RMSE (issue #7256). Plane A is exact (RMSE 0),
+    // plane B is noisy (RMSE > 0), so the z = 0 plane must win.
+    utility::random::Seed(0);
+    utility::random::UniformRealGenerator<double> xy_gen(-1.0, 1.0);
+    utility::random::UniformRealGenerator<double> noise_gen(-0.002, 0.002);
+    std::vector<Eigen::Vector3d> points;
+    points.reserve(200);
+    // Plane A: 100 points exactly on z = 0 (indices 0-99).
+    for (int i = 0; i < 100; ++i) {
+        points.emplace_back(xy_gen(), xy_gen(), 0.0);
+    }
+    // Plane B: 100 points near z = 1 with small noise (indices 100-199).
+    for (int i = 0; i < 100; ++i) {
+        points.emplace_back(xy_gen(), xy_gen(), 1.0 + noise_gen());
+    }
+    geometry::PointCloud pcd(points);
+
+    Eigen::Vector4d plane_model;
+    std::vector<size_t> inliers;
+    utility::random::Seed(0);
+    std::tie(plane_model, inliers) = pcd.SegmentPlane(0.01, 3, 1000);
+
+    // The z = 0 plane wins the fitness tie via its lower inlier RMSE.
+    EXPECT_EQ(inliers.size(), 100);
+    for (size_t idx : inliers) {
+        EXPECT_LT(idx, 100u);
+    }
+    // Plane normal is (0, 0, +/-1) with zero offset (sign is arbitrary).
+    EXPECT_NEAR(std::abs(plane_model(0)), 0.0, 1e-6);
+    EXPECT_NEAR(std::abs(plane_model(1)), 0.0, 1e-6);
+    EXPECT_NEAR(std::abs(plane_model(2)), 1.0, 1e-6);
+    EXPECT_NEAR(std::abs(plane_model(3)), 0.0, 1e-6);
+}
+
 TEST(PointCloud, SegmentPlaneDeterministic) {
     geometry::PointCloud pcd;
     data::PCDPointCloud pointcloud_pcd;

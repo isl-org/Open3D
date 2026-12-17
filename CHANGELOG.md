@@ -101,6 +101,7 @@
 -   Fix `TriangleMesh::SamplePointsPoissonDisk` performance by incrementally updating neighbor weights instead of recomputing them with additional KD-tree queries (issue #7449)
 -   Add `GetMenu` for MenuBase for easy menu item/submenu control. (PR #7295)
 
+-   Use an epsilon comparison for the RANSAC fitness tie-break in `PointCloud::SegmentPlane`, so near-equal fitness values fall through to the inlier-RMSE comparison instead of requiring exact double equality (PR #7639) (issue #7256).
 ## 0.13
 
 -   CUDA support 10.1 -> 11.0. Tensorflow 2.3.1 -> 2.4.1. PyTorch 1.6.0 -> 1.7.1 (PR #3049). This requires a custom PyTorch wheel from <https://github.com/isl-org/open3d_downloads/releases/tag/torch1.7.1> due to PyTorch issue #52663
