@@ -62,8 +62,6 @@ void ComputeUVAtlasPartition(TriangleMesh mesh,
     const uint32_t* triangles_ptr = triangles.GetDataPtr<uint32_t>();
     const int64_t num_triangles = triangles.GetLength();
 
-    typedef uint64_t Edge_t;
-    typedef std::pair<uint32_t, uint32_t> AdjTriangles_t;
     const uint32_t INVALID = static_cast<uint32_t>(-1);
     auto MakeEdge = [](uint32_t idx1, uint32_t idx2) {
         return (uint64_t(std::min(idx1, idx2)) << 32) | std::max(idx1, idx2);

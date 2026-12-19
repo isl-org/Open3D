@@ -1944,5 +1944,26 @@ TEST_P(TriangleMeshPermuteDevices, ComputeChartsAndUVAtlas) {
     EXPECT_TRUE(sphere.HasTriangleAttr("texture_uvs"));
 }
 
+TEST_P(TriangleMeshPermuteDevices, ComputeVertexNormalsCreaseAngle) {
+    core::Device device = GetParam();
+    auto box = t::geometry::TriangleMesh::CreateBox(1.0, 1.0, 1.0,
+                                                    core::Float32, core::Int32,
+                                                    device);
+    box.SetVertexColors(core::Tensor::Ones({8, 3}, core::Float32, device));
+    box.ComputeVertexNormals(true, 45.0);
+    // A cube has 6 faces * 4 corners = 24 split vertices at 90 deg creases.
+    EXPECT_EQ(box.GetVertexPositions().GetLength(), 24);
+    EXPECT_EQ(box.GetVertexNormals().GetLength(), 24);
+    EXPECT_EQ(box.GetVertexColors().GetLength(), 24);
+    EXPECT_EQ(box.GetTriangleIndices().GetLength(), 12);
+
+    // Unsplit path when crease_angle_deg >= 180
+    auto box2 = t::geometry::TriangleMesh::CreateBox(1.0, 1.0, 1.0,
+                                                     core::Float32, core::Int32,
+                                                     device);
+    box2.ComputeVertexNormals(true, 180.0);
+    EXPECT_EQ(box2.GetVertexPositions().GetLength(), 8);
+}
+
 }  // namespace tests
 }  // namespace open3d

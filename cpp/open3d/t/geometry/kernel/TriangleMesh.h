@@ -25,6 +25,13 @@ void ComputeVertexNormalsCPU(const core::Tensor& triangles,
                              const core::Tensor& triangle_normals,
                              core::Tensor& vertex_normals);
 
+void ComputeVertexNormalsCreaseCPU(const core::Tensor& vertices,
+                                   const core::Tensor& triangles,
+                                   double crease_angle_deg,
+                                   core::Tensor& new_triangles,
+                                   core::Tensor& vertex_gather_indices,
+                                   core::Tensor& vertex_normals);
+
 void ComputeTriangleAreasCPU(const core::Tensor& vertices,
                              const core::Tensor& triangles,
                              core::Tensor& triangle_areas);
@@ -94,6 +101,13 @@ void ComputeVertexNormalsSYCL(const core::Tensor& triangles,
                               const core::Tensor& triangle_normals,
                               core::Tensor& vertex_normals);
 
+void ComputeVertexNormalsCreaseSYCL(const core::Tensor& vertices,
+                                    const core::Tensor& triangles,
+                                    double crease_angle_deg,
+                                    core::Tensor& new_triangles,
+                                    core::Tensor& vertex_gather_indices,
+                                    core::Tensor& vertex_normals);
+
 void ComputeTriangleAreasSYCL(const core::Tensor& vertices,
                               const core::Tensor& triangles,
                               core::Tensor& triangle_areas);
@@ -152,6 +166,13 @@ void ComputeTriangleNormalsCUDA(const core::Tensor& vertices,
 void ComputeVertexNormalsCUDA(const core::Tensor& triangles,
                               const core::Tensor& triangle_normals,
                               core::Tensor& vertex_normals);
+
+void ComputeVertexNormalsCreaseCUDA(const core::Tensor& vertices,
+                                    const core::Tensor& triangles,
+                                    double crease_angle_deg,
+                                    core::Tensor& new_triangles,
+                                    core::Tensor& vertex_gather_indices,
+                                    core::Tensor& vertex_normals);
 
 void ComputeTriangleAreasCUDA(const core::Tensor& vertices,
                               const core::Tensor& triangles,

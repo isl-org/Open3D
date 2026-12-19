@@ -225,7 +225,7 @@ OPEN3D_HOST_DEVICE inline T DevClamp(T x, T lo, T hi) {
 
 OPEN3D_HOST_DEVICE inline uint32_t AtomicFetchMinU32(uint32_t* addr,
                                                    uint32_t val) {
-#if defined(__CUDACC__)
+#if defined(__CUDA_ARCH__)
     return atomicMin(addr, val);
 #elif defined(SYCL_LANGUAGE_VERSION)
     return sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
@@ -244,7 +244,7 @@ OPEN3D_HOST_DEVICE inline uint32_t AtomicFetchMinU32(uint32_t* addr,
 
 OPEN3D_HOST_DEVICE inline uint64_t AtomicFetchMinU64(uint64_t* addr,
                                                    uint64_t val) {
-#if defined(__CUDACC__)
+#if defined(__CUDA_ARCH__)
     return static_cast<uint64_t>(
             atomicMin(reinterpret_cast<unsigned long long*>(addr),
                       static_cast<unsigned long long>(val)));
@@ -266,7 +266,7 @@ OPEN3D_HOST_DEVICE inline uint64_t AtomicFetchMinU64(uint64_t* addr,
 OPEN3D_HOST_DEVICE inline uint32_t AtomicCASU32(uint32_t* addr,
                                                 uint32_t expected,
                                                 uint32_t desired) {
-#if defined(__CUDACC__)
+#if defined(__CUDA_ARCH__)
     return atomicCAS(addr, expected, desired);
 #elif defined(SYCL_LANGUAGE_VERSION)
     uint32_t exp = expected;
@@ -285,7 +285,7 @@ OPEN3D_HOST_DEVICE inline uint32_t AtomicCASU32(uint32_t* addr,
 
 OPEN3D_HOST_DEVICE inline int32_t AtomicFetchAddI32(int32_t* addr,
                                                   int32_t val) {
-#if defined(__CUDACC__)
+#if defined(__CUDA_ARCH__)
     return atomicAdd(addr, val);
 #elif defined(SYCL_LANGUAGE_VERSION)
     return sycl::atomic_ref<int32_t, sycl::memory_order::relaxed,
@@ -298,7 +298,7 @@ OPEN3D_HOST_DEVICE inline int32_t AtomicFetchAddI32(int32_t* addr,
 }
 
 OPEN3D_HOST_DEVICE inline void AtomicFetchAddF64(double* addr, double val) {
-#if defined(__CUDACC__)
+#if defined(__CUDA_ARCH__)
     atomicAdd(addr, val);
 #elif defined(SYCL_LANGUAGE_VERSION)
     uint64_t* uaddr = reinterpret_cast<uint64_t*>(addr);
@@ -328,7 +328,7 @@ OPEN3D_HOST_DEVICE inline void AtomicFetchAddF64(double* addr, double val) {
 }
 
 OPEN3D_HOST_DEVICE inline uint32_t FloatToOrderedU32(float f) {
-#if defined(__CUDACC__)
+#if defined(__CUDA_ARCH__)
     uint32_t bits = static_cast<uint32_t>(__float_as_uint(f));
 #elif defined(SYCL_LANGUAGE_VERSION)
     uint32_t bits = sycl::bit_cast<uint32_t>(f);
@@ -338,6 +338,20 @@ OPEN3D_HOST_DEVICE inline uint32_t FloatToOrderedU32(float f) {
 #endif
     uint32_t mask = (bits & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
     return bits ^ mask;
+}
+
+OPEN3D_HOST_DEVICE inline float OrderedU32ToFloat(uint32_t u) {
+    uint32_t mask = (u & 0x80000000u) ? 0x80000000u : 0xFFFFFFFFu;
+    uint32_t bits = u ^ mask;
+#if defined(__CUDA_ARCH__)
+    return __uint_as_float(bits);
+#elif defined(SYCL_LANGUAGE_VERSION)
+    return sycl::bit_cast<float>(bits);
+#else
+    float f;
+    std::memcpy(&f, &bits, sizeof(float));
+    return f;
+#endif
 }
 
 OPEN3D_HOST_DEVICE inline uint64_t SplitMix64(uint64_t x) {
@@ -955,24 +969,47 @@ inline void RemoveSmallConnectedComponentsImpl(const core::Tensor& vertices,
     double* ca_ptr = comp_area.GetDataPtr<double>();
     int32_t* cf_ptr = comp_faces.GetDataPtr<int32_t>();
 
-    core::ParallelFor(device, num_tris, [=] OPEN3D_DEVICE(int64_t f) {
-        const int32_t cid = root_cid_ptr[state_ptr[f] >> 1];
-        const int32_t a = tris_ptr[3 * f];
-        const int32_t b = tris_ptr[3 * f + 1];
-        const int32_t c = tris_ptr[3 * f + 2];
-        const double* p0 = verts_ptr + 3 * a;
-        const double* p1 = verts_ptr + 3 * b;
-        const double* p2 = verts_ptr + 3 * c;
-        const double e1x = p1[0] - p0[0], e1y = p1[1] - p0[1],
-                     e1z = p1[2] - p0[2];
-        const double e2x = p2[0] - p0[0], e2y = p2[1] - p0[1],
-                     e2z = p2[2] - p0[2];
-        const double cx = e1y * e2z - e1z * e2y;
-        const double cy = e1z * e2x - e1x * e2z;
-        const double cz = e1x * e2y - e1y * e2x;
-        const double area = 0.5 * sqrt(cx * cx + cy * cy + cz * cz);
-        AtomicFetchAddF64(&ca_ptr[cid], area);
-        AtomicFetchAddI32(&cf_ptr[cid], 1);
+    constexpr int64_t kChunk = 256;
+    const int64_t num_chunks = (num_tris + kChunk - 1) / kChunk;
+    core::ParallelFor(device, num_chunks, [=] OPEN3D_DEVICE(int64_t ch) {
+        const int64_t begin = ch * kChunk;
+        const int64_t end = DevMin(begin + kChunk, num_tris);
+        int32_t cur_cid = -1;
+        double acc_area = 0.0;
+        int32_t acc_faces = 0;
+        for (int64_t f = begin; f < end; ++f) {
+            const int32_t cid = root_cid_ptr[state_ptr[f] >> 1];
+            const int32_t a = tris_ptr[3 * f];
+            const int32_t b = tris_ptr[3 * f + 1];
+            const int32_t c = tris_ptr[3 * f + 2];
+            const double* p0 = verts_ptr + 3 * a;
+            const double* p1 = verts_ptr + 3 * b;
+            const double* p2 = verts_ptr + 3 * c;
+            const double e1x = p1[0] - p0[0], e1y = p1[1] - p0[1],
+                         e1z = p1[2] - p0[2];
+            const double e2x = p2[0] - p0[0], e2y = p2[1] - p0[1],
+                         e2z = p2[2] - p0[2];
+            const double cx = e1y * e2z - e1z * e2y;
+            const double cy = e1z * e2x - e1x * e2z;
+            const double cz = e1x * e2y - e1y * e2x;
+            const double area = 0.5 * sqrt(cx * cx + cy * cy + cz * cz);
+            if (cid == cur_cid) {
+                acc_area += area;
+                acc_faces += 1;
+            } else {
+                if (cur_cid >= 0) {
+                    AtomicFetchAddF64(&ca_ptr[cur_cid], acc_area);
+                    AtomicFetchAddI32(&cf_ptr[cur_cid], acc_faces);
+                }
+                cur_cid = cid;
+                acc_area = area;
+                acc_faces = 1;
+            }
+        }
+        if (cur_cid >= 0) {
+            AtomicFetchAddF64(&ca_ptr[cur_cid], acc_area);
+            AtomicFetchAddI32(&cf_ptr[cur_cid], acc_faces);
+        }
     });
 
     core::Tensor any_kept = core::Tensor::Zeros({1}, core::Int32, device);
@@ -1119,41 +1156,66 @@ inline void OrientTrianglesImpl(const core::Tensor& vertices,
         cz_mean = mp[2];
     }
 
-    core::ParallelFor(device, num_tris, [=] OPEN3D_DEVICE(int64_t f) {
-        const uint32_t st = state_ptr[f];
-        const int32_t cid = root_cid_ptr[st >> 1];
-        const bool par = (st & 1u) != 0;
-        const int32_t i0 = tris_ptr[3 * f];
-        const int32_t i1 = tris_ptr[3 * f + (par ? 2 : 1)];
-        const int32_t i2 = tris_ptr[3 * f + (par ? 1 : 2)];
-        const double* p0 = verts_ptr + 3 * i0;
-        const double* p1 = verts_ptr + 3 * i1;
-        const double* p2 = verts_ptr + 3 * i2;
+    constexpr int64_t kOrientChunk = 256;
+    const int64_t num_orient_chunks =
+            (num_tris + kOrientChunk - 1) / kOrientChunk;
+    core::ParallelFor(device, num_orient_chunks, [=] OPEN3D_DEVICE(int64_t ch) {
+        const int64_t begin = ch * kOrientChunk;
+        const int64_t end = DevMin(begin + kOrientChunk, num_tris);
+        int32_t cur_cid = -1;
+        double acc_vol = 0.0;
+        double acc_vote = 0.0;
+        for (int64_t f = begin; f < end; ++f) {
+            const uint32_t st = state_ptr[f];
+            const int32_t cid = root_cid_ptr[st >> 1];
+            const bool par = (st & 1u) != 0;
+            const int32_t i0 = tris_ptr[3 * f];
+            const int32_t i1 = tris_ptr[3 * f + (par ? 2 : 1)];
+            const int32_t i2 = tris_ptr[3 * f + (par ? 1 : 2)];
+            const double* p0 = verts_ptr + 3 * i0;
+            const double* p1 = verts_ptr + 3 * i1;
+            const double* p2 = verts_ptr + 3 * i2;
 
-        // Signed volume contribution
-        const double c12x = p1[1] * p2[2] - p1[2] * p2[1];
-        const double c12y = p1[2] * p2[0] - p1[0] * p2[2];
-        const double c12z = p1[0] * p2[1] - p1[1] * p2[0];
-        const double vol = (p0[0] * c12x + p0[1] * c12y + p0[2] * c12z) / 6.0;
-        AtomicFetchAddF64(&cv_ptr[cid], vol);
+            const double c12x = p1[1] * p2[2] - p1[2] * p2[1];
+            const double c12y = p1[2] * p2[0] - p1[0] * p2[2];
+            const double c12z = p1[0] * p2[1] - p1[1] * p2[0];
+            const double vol =
+                    (p0[0] * c12x + p0[1] * c12y + p0[2] * c12z) / 6.0;
 
-        const double e1x = p1[0] - p0[0], e1y = p1[1] - p0[1],
-                     e1z = p1[2] - p0[2];
-        const double e2x = p2[0] - p0[0], e2y = p2[1] - p0[1],
-                     e2z = p2[2] - p0[2];
-        const double nx = e1y * e2z - e1z * e2y;
-        const double ny = e1z * e2x - e1x * e2z;
-        const double nz = e1x * e2y - e1y * e2x;
+            const double e1x = p1[0] - p0[0], e1y = p1[1] - p0[1],
+                         e1z = p1[2] - p0[2];
+            const double e2x = p2[0] - p0[0], e2y = p2[1] - p0[1],
+                         e2z = p2[2] - p0[2];
+            const double nx = e1y * e2z - e1z * e2y;
+            const double ny = e1z * e2x - e1x * e2z;
+            const double nz = e1x * e2y - e1y * e2x;
 
-        if (has_ref) {
-            const double* rn = ref_ptr + 3 * f;
-            AtomicFetchAddF64(&cvote_ptr[cid],
-                              nx * rn[0] + ny * rn[1] + nz * rn[2]);
-        } else {
-            const double gx = (p0[0] + p1[0] + p2[0]) / 3.0 - cx_mean;
-            const double gy = (p0[1] + p1[1] + p2[1]) / 3.0 - cy_mean;
-            const double gz = (p0[2] + p1[2] + p2[2]) / 3.0 - cz_mean;
-            AtomicFetchAddF64(&cvote_ptr[cid], nx * gx + ny * gy + nz * gz);
+            double vote = 0.0;
+            if (has_ref) {
+                const double* rn = ref_ptr + 3 * f;
+                vote = nx * rn[0] + ny * rn[1] + nz * rn[2];
+            } else {
+                const double gx = (p0[0] + p1[0] + p2[0]) / 3.0 - cx_mean;
+                const double gy = (p0[1] + p1[1] + p2[1]) / 3.0 - cy_mean;
+                const double gz = (p0[2] + p1[2] + p2[2]) / 3.0 - cz_mean;
+                vote = nx * gx + ny * gy + nz * gz;
+            }
+            if (cid == cur_cid) {
+                acc_vol += vol;
+                acc_vote += vote;
+            } else {
+                if (cur_cid >= 0) {
+                    AtomicFetchAddF64(&cv_ptr[cur_cid], acc_vol);
+                    AtomicFetchAddF64(&cvote_ptr[cur_cid], acc_vote);
+                }
+                cur_cid = cid;
+                acc_vol = vol;
+                acc_vote = vote;
+            }
+        }
+        if (cur_cid >= 0) {
+            AtomicFetchAddF64(&cv_ptr[cur_cid], acc_vol);
+            AtomicFetchAddF64(&cvote_ptr[cur_cid], acc_vote);
         }
     });
 
@@ -1209,6 +1271,15 @@ OPEN3D_HOST_DEVICE inline bool SolveQuadric3x3(const Quadric3d& Q,
     const double a22 = Q.q[7] + reg;
     const double b0 = -Q.q[3], b1 = -Q.q[6], b2 = -Q.q[8];
 
+    const double mx = 0.5 * (p_u[0] + p_v[0]);
+    const double my = 0.5 * (p_u[1] + p_v[1]);
+    const double mz = 0.5 * (p_u[2] + p_v[2]);
+    // Regularize around edge midpoint m so rank-1/rank-2 (planar/crease)
+    // quadrics do not drift toward the world origin.
+    const double r0 = b0 - (Q.q[0] * mx + Q.q[1] * my + Q.q[2] * mz);
+    const double r1 = b1 - (Q.q[1] * mx + Q.q[4] * my + Q.q[5] * mz);
+    const double r2 = b2 - (Q.q[2] * mx + Q.q[5] * my + Q.q[7] * mz);
+
     const double c00 = a11 * a22 - a12 * a12;
     const double c01 = a02 * a12 - a01 * a22;
     const double c02 = a01 * a12 - a02 * a11;
@@ -1219,18 +1290,17 @@ OPEN3D_HOST_DEVICE inline bool SolveQuadric3x3(const Quadric3d& Q,
         const double c11 = a00 * a22 - a02 * a02;
         const double c12 = a01 * a02 - a00 * a12;
         const double c22 = a00 * a11 - a01 * a01;
-        const double x = (c00 * b0 + c01 * b1 + c02 * b2) * inv;
-        const double y = (c01 * b0 + c11 * b1 + c12 * b2) * inv;
-        const double z = (c02 * b0 + c12 * b1 + c22 * b2) * inv;
+        const double dx_m = (c00 * r0 + c01 * r1 + c02 * r2) * inv;
+        const double dy_m = (c01 * r0 + c11 * r1 + c12 * r2) * inv;
+        const double dz_m = (c02 * r0 + c12 * r1 + c22 * r2) * inv;
+        const double x = mx + dx_m;
+        const double y = my + dy_m;
+        const double z = mz + dz_m;
         // Guard against wild extrapolation far outside the edge bounding box.
         const double dx = p_v[0] - p_u[0], dy = p_v[1] - p_u[1],
                      dz = p_v[2] - p_u[2];
         const double elen2 = dx * dx + dy * dy + dz * dz;
-        const double mx = 0.5 * (p_u[0] + p_v[0]);
-        const double my = 0.5 * (p_u[1] + p_v[1]);
-        const double mz = 0.5 * (p_u[2] + p_v[2]);
-        const double d2 = (x - mx) * (x - mx) + (y - my) * (y - my) +
-                          (z - mz) * (z - mz);
+        const double d2 = dx_m * dx_m + dy_m * dy_m + dz_m * dz_m;
         if (d2 <= 4.0 * DevMax(elen2, 1e-12)) {
             p_out[0] = x;
             p_out[1] = y;
@@ -1241,9 +1311,6 @@ OPEN3D_HOST_DEVICE inline bool SolveQuadric3x3(const Quadric3d& Q,
     }
 
     // Fallback: best of u, v, midpoint.
-    const double mx = 0.5 * (p_u[0] + p_v[0]);
-    const double my = 0.5 * (p_u[1] + p_v[1]);
-    const double mz = 0.5 * (p_u[2] + p_v[2]);
     const double eu = DevMax(0.0, EvalQuadric(Q, p_u[0], p_u[1], p_u[2]));
     const double ev = DevMax(0.0, EvalQuadric(Q, p_v[0], p_v[1], p_v[2]));
     const double em = DevMax(0.0, EvalQuadric(Q, mx, my, mz));
@@ -1347,29 +1414,82 @@ inline std::pair<core::Tensor, core::Tensor> SimplifyQuadricDecimationImpl(
                           [=] OPEN3D_DEVICE(int64_t eid) {
                               const int32_t s = off_ptr[eid];
                               const int32_t e = off_ptr[eid + 1];
-                              if (e - s != 1) return;
+                              const int32_t deg = e - s;
+                              if (deg != 1 && deg != 2) return;
                               const int32_t u = ep_ptr[2 * eid];
                               const int32_t v = ep_ptr[2 * eid + 1];
-                              bnd_ptr[u] = 1;
-                              bnd_ptr[v] = 1;
-                              const int32_t f = val_ptr[s] / 3;
-                              const int32_t i0 = tris_ptr[3 * f];
-                              const int32_t i1 = tris_ptr[3 * f + 1];
-                              const int32_t i2 = tris_ptr[3 * f + 2];
-                              const double* p0 = pos_ptr + 3 * i0;
-                              const double* p1 = pos_ptr + 3 * i1;
-                              const double* p2 = pos_ptr + 3 * i2;
-                              const double fnx = (p1[1] - p0[1]) * (p2[2] - p0[2]) -
-                                                 (p1[2] - p0[2]) * (p2[1] - p0[1]);
-                              const double fny = (p1[2] - p0[2]) * (p2[0] - p0[0]) -
-                                                 (p1[0] - p0[0]) * (p2[2] - p0[2]);
-                              const double fnz = (p1[0] - p0[0]) * (p2[1] - p0[1]) -
-                                                 (p1[1] - p0[1]) * (p2[0] - p0[0]);
                               const double* pu = pos_ptr + 3 * u;
                               const double* pv = pos_ptr + 3 * v;
                               const double ex = pv[0] - pu[0],
                                            ey = pv[1] - pu[1],
                                            ez = pv[2] - pu[2];
+                              const double elen2 = ex * ex + ey * ey + ez * ez;
+                              if (elen2 <= 1e-18) return;
+
+                              auto tri_normal = [&](int32_t f, double& nx,
+                                                    double& ny, double& nz) {
+                                  const double* p0 =
+                                          pos_ptr + 3 * tris_ptr[3 * f];
+                                  const double* p1 =
+                                          pos_ptr + 3 * tris_ptr[3 * f + 1];
+                                  const double* p2 =
+                                          pos_ptr + 3 * tris_ptr[3 * f + 2];
+                                  nx = (p1[1] - p0[1]) * (p2[2] - p0[2]) -
+                                       (p1[2] - p0[2]) * (p2[1] - p0[1]);
+                                  ny = (p1[2] - p0[2]) * (p2[0] - p0[0]) -
+                                       (p1[0] - p0[0]) * (p2[2] - p0[2]);
+                                  nz = (p1[0] - p0[0]) * (p2[1] - p0[1]) -
+                                       (p1[1] - p0[1]) * (p2[0] - p0[0]);
+                                  const double n =
+                                          sqrt(nx * nx + ny * ny + nz * nz);
+                                  if (n <= 1e-18) return false;
+                                  nx /= n;
+                                  ny /= n;
+                                  nz /= n;
+                                  return true;
+                              };
+
+                              double fnx = 0.0, fny = 0.0, fnz = 0.0;
+                              double w = 0.0;
+                              if (deg == 1) {
+                                  bnd_ptr[u] = 1;
+                                  bnd_ptr[v] = 1;
+                                  if (!tri_normal(val_ptr[s] / 3, fnx, fny,
+                                                  fnz)) {
+                                      return;
+                                  }
+                                  w = boundary_weight * elen2;
+                              } else {
+                                  double n0x, n0y, n0z, n1x, n1y, n1z;
+                                  if (!tri_normal(val_ptr[s] / 3, n0x, n0y,
+                                                  n0z) ||
+                                      !tri_normal(val_ptr[s + 1] / 3, n1x, n1y,
+                                                  n1z)) {
+                                      return;
+                                  }
+                                  const double dot = n0x * n1x + n0y * n1y +
+                                                     n0z * n1z;
+                                  // Dihedral angle > 35 deg (cos(35 deg) ~= 0.81915)
+                                  if (dot >= 0.819152 || dot <= -0.999) {
+                                      return;
+                                  }
+                                  fnx = n0x + n1x;
+                                  fny = n0y + n1y;
+                                  fnz = n0z + n1z;
+                                  const double fn =
+                                          sqrt(fnx * fnx + fny * fny +
+                                               fnz * fnz);
+                                  if (fn <= 1e-12) {
+                                      fnx = n0x;
+                                      fny = n0y;
+                                      fnz = n0z;
+                                  } else {
+                                      fnx /= fn;
+                                      fny /= fn;
+                                      fnz /= fn;
+                                  }
+                                  w = elen2;
+                              }
                               double bnx = ey * fnz - ez * fny;
                               double bny = ez * fnx - ex * fnz;
                               double bnz = ex * fny - ey * fnx;
@@ -1379,8 +1499,6 @@ inline std::pair<core::Tensor, core::Tensor> SimplifyQuadricDecimationImpl(
                               bnx /= bn;
                               bny /= bn;
                               bnz /= bn;
-                              const double elen2 = ex * ex + ey * ey + ez * ez;
-                              const double w = boundary_weight * elen2;
                               const double d =
                                       -(bnx * pu[0] + bny * pu[1] + bnz * pu[2]);
                               const double vals[10] = {
@@ -1400,14 +1518,18 @@ inline std::pair<core::Tensor, core::Tensor> SimplifyQuadricDecimationImpl(
     int32_t* alive_ptr = tri_alive.GetDataPtr<int32_t>();
     core::Tensor vert_redirect({num_verts}, core::Int32, device);
     int32_t* redir_ptr = vert_redirect.GetDataPtr<int32_t>();
-    core::Tensor vert_best({num_verts}, core::UInt64, device);
-    uint64_t* vbest_ptr = vert_best.GetDataPtr<uint64_t>();
+
+    // Progressive error threshold (CuMesh / Kobbelt et al. 1998) so near-planar
+    // regions collapse before high-frequency crease/grill edges enter the MIS.
+    double pass_thresh = (maximum_error < 1e-8) ? maximum_error : 1e-8;
 
     // Reusable working buffers for active faces
     int64_t active_faces = num_tris;
     for (int pass = 0;
          pass < max_passes && active_faces > target_number_of_triangles;
          ++pass) {
+        const double cur_thresh =
+                (pass_thresh < maximum_error) ? pass_thresh : maximum_error;
         // Gather active face indices
         core::Tensor active_off({num_tris}, core::Int32, device);
         int32_t* aoff_ptr = active_off.GetDataPtr<int32_t>();
@@ -1464,7 +1586,9 @@ inline std::pair<core::Tensor, core::Tensor> SimplifyQuadricDecimationImpl(
             }
         });
 
-        vert_best.Fill(0xFFFFFFFFFFFFFFFFULL);
+        core::Tensor face_best({active_faces}, core::UInt64, device);
+        face_best.Fill(0xFFFFFFFFFFFFFFFFULL);
+        uint64_t* fbest_ptr = face_best.GetDataPtr<uint64_t>();
         core::Tensor edge_opt({num_edges, 3}, core::Float64, device);
         core::Tensor edge_valid =
                 core::Tensor::Zeros({num_edges}, core::Int32, device);
@@ -1522,8 +1646,9 @@ inline std::pair<core::Tensor, core::Tensor> SimplifyQuadricDecimationImpl(
             SolveQuadric3x3(Q, pos_ptr + 3 * u, pos_ptr + 3 * v, p_opt,
                             qem_err);
 
-            // Normal flip & skinny triangle check over incident faces of u and v
-            double max_skinny = 0.0;
+            // Normal flip & bounded equilateral shape check (1.0 - mu) over incident faces
+            double sum_skinny = 0.0;
+            int32_t cnt_skinny = 0;
             for (int side = 0; side < 2; ++side) {
                 const int32_t vert = (side == 0) ? u : v;
                 const int32_t b = (side == 0) ? bu : bv;
@@ -1566,51 +1691,33 @@ inline std::pair<core::Tensor, core::Tensor> SimplifyQuadricDecimationImpl(
                     if (onorm > 1e-18) {
                         const double dot = (onx * nnx + ony * nny + onz * nnz) /
                                            (onorm * nnorm);
-                        if (dot < 0.2) return;
+                        if (dot < 0.0) return;
                     }
                     const double ne3x = nc[0] - nb[0], ne3y = nc[1] - nb[1],
                                  ne3z = nc[2] - nb[2];
-                    const double nl1 =
-                            sqrt(ne1x * ne1x + ne1y * ne1y + ne1z * ne1z);
-                    const double nl2 =
-                            sqrt(ne2x * ne2x + ne2y * ne2y + ne2z * ne2z);
-                    const double nl3 =
-                            sqrt(ne3x * ne3x + ne3y * ne3y + ne3z * ne3z);
-                    const double nl_max = DevMax(nl1, DevMax(nl2, nl3));
-                    const double n_aspect =
-                            (nl_max * (nl1 + nl2 + nl3)) / (2.0 * nnorm);
-                    if (n_aspect > 8.0) {
-                        const double oe3x = oc[0] - ob[0],
-                                     oe3y = oc[1] - ob[1],
-                                     oe3z = oc[2] - ob[2];
-                        const double ol1 = sqrt(oe1x * oe1x + oe1y * oe1y +
-                                                oe1z * oe1z);
-                        const double ol2 = sqrt(oe2x * oe2x + oe2y * oe2y +
-                                                oe2z * oe2z);
-                        const double ol3 = sqrt(oe3x * oe3x + oe3y * oe3y +
-                                                oe3z * oe3z);
-                        const double ol_max = DevMax(ol1, DevMax(ol2, ol3));
-                        const double o_aspect =
-                                (onorm > 1e-18)
-                                        ? (ol_max * (ol1 + ol2 + ol3)) /
-                                                  (2.0 * onorm)
-                                        : 1e9;
-                        if (n_aspect > o_aspect * 1.25) return;
-                    }
-                    const double l2 = nl1 * nl1 + nl2 * nl2 + nl3 * nl3;
-                    const double skinny = l2 / nnorm;
-                    if (skinny > max_skinny) max_skinny = skinny;
+                    const double l2_sum =
+                            ne1x * ne1x + ne1y * ne1y + ne1z * ne1z +
+                            ne2x * ne2x + ne2y * ne2y + ne2z * ne2z +
+                            ne3x * ne3x + ne3y * ne3y + ne3z * ne3z;
+                    const double mu = DevClamp(
+                            (3.4641016151377544 * nnorm) /
+                                    DevMax(l2_sum, 1e-18),
+                            0.0, 1.0);
+                    sum_skinny += (1.0 - mu);
+                    ++cnt_skinny;
                 }
             }
 
+            const double mean_skinny =
+                    (cnt_skinny > 0) ? (sum_skinny / cnt_skinny) : 0.0;
             const double* pu = pos_ptr + 3 * u;
             const double* pv = pos_ptr + 3 * v;
             const double elen2 = (pv[0] - pu[0]) * (pv[0] - pu[0]) +
                                  (pv[1] - pu[1]) * (pv[1] - pu[1]) +
                                  (pv[2] - pu[2]) * (pv[2] - pu[2]);
             const double total_err = qem_err + lambda_edge_length * elen2 +
-                                     lambda_skinny * max_skinny * elen2;
-            if (total_err > maximum_error) return;
+                                     lambda_skinny * mean_skinny * elen2;
+            if (total_err > cur_thresh) return;
 
             eopt_ptr[3 * eid] = p_opt[0];
             eopt_ptr[3 * eid + 1] = p_opt[1];
@@ -1621,8 +1728,15 @@ inline std::pair<core::Tensor, core::Tensor> SimplifyQuadricDecimationImpl(
                              FloatToOrderedU32(static_cast<float>(total_err)))
                      << 32) |
                     static_cast<uint64_t>(static_cast<uint32_t>(eid));
-            AtomicFetchMinU64(&vbest_ptr[u], ckey);
-            AtomicFetchMinU64(&vbest_ptr[v], ckey);
+            // 1-ring face-disjoint MIS propagation (CuMesh simplify.cu):
+            // prevents two opposite edges of a thin strut from collapsing
+            // simultaneously in the same pass.
+            for (int32_t idx = bu; idx < eu; ++idx) {
+                AtomicFetchMinU64(&fbest_ptr[vfv_ptr[idx]], ckey);
+            }
+            for (int32_t idx = bv; idx < ev; ++idx) {
+                AtomicFetchMinU64(&fbest_ptr[vfv_ptr[idx]], ckey);
+            }
         });
 
         core::ParallelFor(device, num_verts, [=] OPEN3D_DEVICE(int64_t v) {
@@ -1640,18 +1754,38 @@ inline std::pair<core::Tensor, core::Tensor> SimplifyQuadricDecimationImpl(
             }
             const int32_t u = ep_ptr[2 * eid];
             const int32_t v = ep_ptr[2 * eid + 1];
-            isel_ptr[eid] = ((vbest_ptr[u] & 0xFFFFFFFFULL) ==
-                                     static_cast<uint64_t>(eid) &&
-                             (vbest_ptr[v] & 0xFFFFFFFFULL) ==
-                                     static_cast<uint64_t>(eid))
-                                    ? 1
-                                    : 0;
+            bool won = true;
+            const int32_t bu = vb_ptr[u], eu = ve_ptr[u];
+            for (int32_t idx = bu; idx < eu; ++idx) {
+                if ((fbest_ptr[vfv_ptr[idx]] & 0xFFFFFFFFULL) !=
+                    static_cast<uint64_t>(eid)) {
+                    won = false;
+                    break;
+                }
+            }
+            if (won) {
+                const int32_t bv = vb_ptr[v], ev = ve_ptr[v];
+                for (int32_t idx = bv; idx < ev; ++idx) {
+                    if ((fbest_ptr[vfv_ptr[idx]] & 0xFFFFFFFFULL) !=
+                        static_cast<uint64_t>(eid)) {
+                        won = false;
+                        break;
+                    }
+                }
+            }
+            isel_ptr[eid] = won ? 1 : 0;
         });
 
         const int64_t num_sel =
                 ExclusiveScanInt32(device, isel_ptr, soff_ptr, num_edges);
         if (num_sel == 0) {
-            break;
+            if (cur_thresh >= maximum_error) {
+                break;
+            }
+            pass_thresh = (pass_thresh * 2.0 < maximum_error)
+                                  ? pass_thresh * 2.0
+                                  : maximum_error;
+            continue;
         }
 
         core::Tensor sel_eids({num_sel}, core::Int32, device);
@@ -1666,7 +1800,8 @@ inline std::pair<core::Tensor, core::Tensor> SimplifyQuadricDecimationImpl(
                 if (isel_ptr[eid] != 0) {
                     const int32_t idx = soff_ptr[eid];
                     seids_ptr[idx] = static_cast<int32_t>(eid);
-                    skeys_ptr[idx] = vbest_ptr[ep_ptr[2 * eid]];
+                    const int32_t u = ep_ptr[2 * eid];
+                    skeys_ptr[idx] = fbest_ptr[vfv_ptr[vb_ptr[u]]];
                 }
             });
             SortPairsUint64Int32(device, skeys_ptr, seids_ptr, num_sel);
@@ -1705,6 +1840,12 @@ inline std::pair<core::Tensor, core::Tensor> SimplifyQuadricDecimationImpl(
                 alive_ptr[f] = 0;
             }
         });
+
+        if (num_apply * 2 * 100 < active_faces && cur_thresh < maximum_error) {
+            pass_thresh = (pass_thresh * 2.0 < maximum_error)
+                                  ? pass_thresh * 2.0
+                                  : maximum_error;
+        }
     }
 
     // Compact surviving triangles and vertices
@@ -1760,14 +1901,18 @@ inline int ComputeChartsImpl(const core::Tensor& vertices,
 
     core::Tensor chart_id({num_tris}, core::Int32, device);
     core::Tensor chart_n({num_tris, 3}, core::Float64, device);
+    core::Tensor face_n({num_tris, 3}, core::Float64, device);
     core::Tensor chart_cone =
             core::Tensor::Zeros({num_tris}, core::Float64, device);
+    core::Tensor face_area({num_tris}, core::Float64, device);
     core::Tensor chart_area({num_tris}, core::Float64, device);
     core::Tensor chart_perim({num_tris}, core::Float64, device);
 
     int32_t* cid_ptr = chart_id.GetDataPtr<int32_t>();
+    double* fn_ptr = face_n.GetDataPtr<double>();
     double* cn_ptr = chart_n.GetDataPtr<double>();
     double* cc_ptr = chart_cone.GetDataPtr<double>();
+    double* fa_ptr = face_area.GetDataPtr<double>();
     double* ca_ptr = chart_area.GetDataPtr<double>();
     double* cp_ptr = chart_perim.GetDataPtr<double>();
 
@@ -1795,9 +1940,13 @@ inline int ComputeChartsImpl(const core::Tensor& vertices,
             ny = 0.0;
             nz = 1.0;
         }
+        fn_ptr[3 * f] = nx;
+        fn_ptr[3 * f + 1] = ny;
+        fn_ptr[3 * f + 2] = nz;
         cn_ptr[3 * f] = nx;
         cn_ptr[3 * f + 1] = ny;
         cn_ptr[3 * f + 2] = nz;
+        fa_ptr[f] = 0.5 * norm;
         ca_ptr[f] = 0.5 * norm;
         cp_ptr[f] = sqrt(e1x * e1x + e1y * e1y + e1z * e1z) +
                     sqrt(e2x * e2x + e2y * e2y + e2z * e2z) +
@@ -1837,22 +1986,86 @@ inline int ComputeChartsImpl(const core::Tensor& vertices,
 
     core::Tensor chart_best({num_tris}, core::UInt64, device);
     core::Tensor chart_redir({num_tris}, core::Int32, device);
-    core::Tensor edge_valid({num_edges}, core::Int32, device);
+    core::Tensor cc_inv_u32({num_tris}, core::UInt32, device);
+    core::Tensor pair_keys({num_edges}, core::UInt64, device);
+    core::Tensor pair_eids({num_edges}, core::Int32, device);
+    core::Tensor pair_flag({num_edges}, core::Int32, device);
+    core::Tensor pair_off({num_edges}, core::Int32, device);
     uint64_t* cbest_ptr = chart_best.GetDataPtr<uint64_t>();
     int32_t* credir_ptr = chart_redir.GetDataPtr<int32_t>();
-    int32_t* ev_ptr = edge_valid.GetDataPtr<int32_t>();
+    uint32_t* cc_u32_ptr = cc_inv_u32.GetDataPtr<uint32_t>();
+    uint64_t* pkeys_ptr = pair_keys.GetDataPtr<uint64_t>();
+    int32_t* peids_ptr = pair_eids.GetDataPtr<int32_t>();
+    int32_t* pflag_ptr = pair_flag.GetDataPtr<int32_t>();
+    int32_t* poff_ptr = pair_off.GetDataPtr<int32_t>();
 
-    for (int iter = 0; iter < 32; ++iter) {
-        chart_best.Fill(0xFFFFFFFFFFFFFFFFULL);
-        edge_valid.Fill(0);
-
+    // Converge until 0 merges occur (CuMesh atlas.cu) rather than capping at 32.
+    for (int iter = 0; iter < 512; ++iter) {
+        // 1. Collect & deduplicate inter-chart edges (c0 < c1) to sum total
+        // shared boundary length per chart pair.
         core::ParallelFor(device, num_edges, [=] OPEN3D_DEVICE(int64_t eid) {
             const int32_t f0 = ef0_ptr[eid];
             const int32_t f1 = ef1_ptr[eid];
-            if (f0 < 0 || f1 < 0) return;
+            if (f0 < 0 || f1 < 0) {
+                pflag_ptr[eid] = 0;
+                return;
+            }
             const int32_t c0 = cid_ptr[f0];
             const int32_t c1 = cid_ptr[f1];
-            if (c0 == c1) return;
+            pflag_ptr[eid] = (c0 != c1) ? 1 : 0;
+        });
+        const int64_t num_inter =
+                ExclusiveScanInt32(device, pflag_ptr, poff_ptr, num_edges);
+        if (num_inter == 0) break;
+
+        core::ParallelFor(device, num_edges, [=] OPEN3D_DEVICE(int64_t eid) {
+            if (pflag_ptr[eid] == 0) return;
+            const int32_t c0 = cid_ptr[ef0_ptr[eid]];
+            const int32_t c1 = cid_ptr[ef1_ptr[eid]];
+            const uint32_t lo = static_cast<uint32_t>(DevMin(c0, c1));
+            const uint32_t hi = static_cast<uint32_t>(DevMax(c0, c1));
+            const int32_t idx = poff_ptr[eid];
+            pkeys_ptr[idx] = (static_cast<uint64_t>(lo) << 32) | hi;
+            peids_ptr[idx] = static_cast<int32_t>(eid);
+        });
+        SortPairsUint64Int32(device, pkeys_ptr, peids_ptr, num_inter);
+
+        core::Tensor uniq_flag({num_inter}, core::Int32, device);
+        core::Tensor uniq_off({num_inter}, core::Int32, device);
+        int32_t* uf_ptr = uniq_flag.GetDataPtr<int32_t>();
+        int32_t* uo_ptr = uniq_off.GetDataPtr<int32_t>();
+        core::ParallelFor(device, num_inter, [=] OPEN3D_DEVICE(int64_t i) {
+            uf_ptr[i] = (i == 0 || pkeys_ptr[i] != pkeys_ptr[i - 1]) ? 1 : 0;
+        });
+        const int64_t num_pairs =
+                ExclusiveScanInt32(device, uf_ptr, uo_ptr, num_inter);
+
+        core::Tensor pair_start({num_pairs + 1}, core::Int32, device);
+        core::Tensor pair_shared({num_pairs}, core::Float64, device);
+        core::Tensor pair_valid =
+                core::Tensor::Zeros({num_pairs}, core::Int32, device);
+        int32_t* ps_ptr = pair_start.GetDataPtr<int32_t>();
+        double* psh_ptr = pair_shared.GetDataPtr<double>();
+        int32_t* pv_ptr = pair_valid.GetDataPtr<int32_t>();
+        core::ParallelFor(device, num_inter, [=] OPEN3D_DEVICE(int64_t i) {
+            if (uf_ptr[i] != 0) {
+                ps_ptr[uo_ptr[i]] = static_cast<int32_t>(i);
+            }
+            if (i == num_inter - 1) {
+                ps_ptr[num_pairs] = static_cast<int32_t>(num_inter);
+            }
+        });
+
+        chart_best.Fill(0xFFFFFFFFFFFFFFFFULL);
+        core::ParallelFor(device, num_pairs, [=] OPEN3D_DEVICE(int64_t pid) {
+            const uint64_t key = pkeys_ptr[ps_ptr[pid]];
+            const int32_t c0 = static_cast<int32_t>(key >> 32);
+            const int32_t c1 = static_cast<int32_t>(key & 0xFFFFFFFFULL);
+            double slen = 0.0;
+            for (int32_t j = ps_ptr[pid]; j < ps_ptr[pid + 1]; ++j) {
+                slen += elen_ptr[peids_ptr[j]];
+            }
+            psh_ptr[pid] = slen;
 
             const double a0 = DevMax(ca_ptr[c0], 1e-18);
             const double a1 = DevMax(ca_ptr[c1], 1e-18);
@@ -1873,23 +2086,22 @@ inline int ComputeChartsImpl(const core::Tensor& vertices,
                     cn_ptr[3 * c1] * mx + cn_ptr[3 * c1 + 1] * my +
                             cn_ptr[3 * c1 + 2] * mz,
                     -1.0, 1.0);
-            const double th0 = cc_ptr[c0] + acos(dot0);
-            const double th1 = cc_ptr[c1] + acos(dot1);
-            const double th = DevMax(th0, th1);
+            const double th =
+                    DevMax(cc_ptr[c0] + acos(dot0), cc_ptr[c1] + acos(dot1));
             if (th > threshold_cone_half_angle_rad) return;
 
             const double a_sum = a0 + a1;
-            const double p_merged = DevMax(
-                    0.0, cp_ptr[c0] + cp_ptr[c1] - 2.0 * elen_ptr[eid]);
+            const double p_merged =
+                    DevMax(0.0, cp_ptr[c0] + cp_ptr[c1] - 2.0 * slen);
             const double cost =
                     th + area_penalty_weight * a_sum +
                     perimeter_area_ratio_weight * (p_merged * p_merged / a_sum);
-            ev_ptr[eid] = 1;
+            pv_ptr[pid] = 1;
             const uint64_t ckey =
                     (static_cast<uint64_t>(
                              FloatToOrderedU32(static_cast<float>(cost)))
                      << 32) |
-                    static_cast<uint64_t>(static_cast<uint32_t>(eid));
+                    static_cast<uint64_t>(static_cast<uint32_t>(pid));
             AtomicFetchMinU64(&cbest_ptr[c0], ckey);
             AtomicFetchMinU64(&cbest_ptr[c1], ckey);
         });
@@ -1901,47 +2113,18 @@ inline int ComputeChartsImpl(const core::Tensor& vertices,
         core::Tensor merged_cnt = core::Tensor::Zeros({1}, core::Int32, device);
         int32_t* mc_ptr = merged_cnt.GetDataPtr<int32_t>();
 
-        core::ParallelFor(device, num_edges, [=] OPEN3D_DEVICE(int64_t eid) {
-            if (ev_ptr[eid] == 0) return;
-            int32_t c0 = cid_ptr[ef0_ptr[eid]];
-            int32_t c1 = cid_ptr[ef1_ptr[eid]];
-            if (c0 == c1) return;
+        core::ParallelFor(device, num_pairs, [=] OPEN3D_DEVICE(int64_t pid) {
+            if (pv_ptr[pid] == 0) return;
+            const uint64_t key = pkeys_ptr[ps_ptr[pid]];
+            const int32_t c0 = static_cast<int32_t>(key >> 32);
+            const int32_t c1 = static_cast<int32_t>(key & 0xFFFFFFFFULL);
             if ((cbest_ptr[c0] & 0xFFFFFFFFULL) ==
-                        static_cast<uint64_t>(eid) &&
+                        static_cast<uint64_t>(pid) &&
                 (cbest_ptr[c1] & 0xFFFFFFFFULL) ==
-                        static_cast<uint64_t>(eid)) {
-                if (c0 > c1) {
-                    int32_t t = c0;
-                    c0 = c1;
-                    c1 = t;
-                }
-                const double a0 = DevMax(ca_ptr[c0], 1e-18);
-                const double a1 = DevMax(ca_ptr[c1], 1e-18);
-                double mx = a0 * cn_ptr[3 * c0] + a1 * cn_ptr[3 * c1];
-                double my = a0 * cn_ptr[3 * c0 + 1] + a1 * cn_ptr[3 * c1 + 1];
-                double mz = a0 * cn_ptr[3 * c0 + 2] + a1 * cn_ptr[3 * c1 + 2];
-                const double mn = sqrt(mx * mx + my * my + mz * mz);
-                if (mn > 1e-18) {
-                    mx /= mn;
-                    my /= mn;
-                    mz /= mn;
-                }
-                const double dot0 = DevClamp(
-                        cn_ptr[3 * c0] * mx + cn_ptr[3 * c0 + 1] * my +
-                                cn_ptr[3 * c0 + 2] * mz,
-                        -1.0, 1.0);
-                const double dot1 = DevClamp(
-                        cn_ptr[3 * c1] * mx + cn_ptr[3 * c1 + 1] * my +
-                                cn_ptr[3 * c1 + 2] * mz,
-                        -1.0, 1.0);
-                cc_ptr[c0] =
-                        DevMax(cc_ptr[c0] + acos(dot0), cc_ptr[c1] + acos(dot1));
-                cn_ptr[3 * c0] = mx;
-                cn_ptr[3 * c0 + 1] = my;
-                cn_ptr[3 * c0 + 2] = mz;
-                ca_ptr[c0] = a0 + a1;
-                cp_ptr[c0] = DevMax(
-                        0.0, cp_ptr[c0] + cp_ptr[c1] - 2.0 * elen_ptr[eid]);
+                        static_cast<uint64_t>(pid)) {
+                ca_ptr[c0] = ca_ptr[c0] + ca_ptr[c1];
+                cp_ptr[c0] = DevMax(0.0, cp_ptr[c0] + cp_ptr[c1] -
+                                                 2.0 * psh_ptr[pid]);
                 credir_ptr[c1] = c0;
                 AtomicFetchAddI32(mc_ptr, 1);
             }
@@ -1951,6 +2134,45 @@ inline int ComputeChartsImpl(const core::Tensor& vertices,
 
         core::ParallelFor(device, num_tris, [=] OPEN3D_DEVICE(int64_t f) {
             cid_ptr[f] = credir_ptr[cid_ptr[f]];
+        });
+
+        // Recompute exact chart normal and tight max_f acos(n_chart . n_f)
+        // from member faces (eliminating triangle-inequality cone drift).
+        chart_n.Fill(0.0);
+        cc_inv_u32.Fill(0xFFFFFFFFu);
+        core::ParallelFor(device, num_tris, [=] OPEN3D_DEVICE(int64_t f) {
+            const int32_t c = cid_ptr[f];
+            const double w = DevMax(fa_ptr[f], 1e-18);
+            AtomicFetchAddF64(&cn_ptr[3 * c], w * fn_ptr[3 * f]);
+            AtomicFetchAddF64(&cn_ptr[3 * c + 1], w * fn_ptr[3 * f + 1]);
+            AtomicFetchAddF64(&cn_ptr[3 * c + 2], w * fn_ptr[3 * f + 2]);
+        });
+        core::ParallelFor(device, num_tris, [=] OPEN3D_DEVICE(int64_t c) {
+            const double nx = cn_ptr[3 * c];
+            const double ny = cn_ptr[3 * c + 1];
+            const double nz = cn_ptr[3 * c + 2];
+            const double n = sqrt(nx * nx + ny * ny + nz * nz);
+            if (n > 1e-18) {
+                cn_ptr[3 * c] = nx / n;
+                cn_ptr[3 * c + 1] = ny / n;
+                cn_ptr[3 * c + 2] = nz / n;
+            }
+        });
+        core::ParallelFor(device, num_tris, [=] OPEN3D_DEVICE(int64_t f) {
+            const int32_t c = cid_ptr[f];
+            const double d = DevClamp(
+                    cn_ptr[3 * c] * fn_ptr[3 * f] +
+                            cn_ptr[3 * c + 1] * fn_ptr[3 * f + 1] +
+                            cn_ptr[3 * c + 2] * fn_ptr[3 * f + 2],
+                    -1.0, 1.0);
+            const float ang = static_cast<float>(acos(d));
+            AtomicFetchMinU32(&cc_u32_ptr[c], ~FloatToOrderedU32(ang));
+        });
+        core::ParallelFor(device, num_tris, [=] OPEN3D_DEVICE(int64_t c) {
+            const uint32_t inv = cc_u32_ptr[c];
+            if (inv != 0xFFFFFFFFu) {
+                cc_ptr[c] = static_cast<double>(OrderedU32ToFloat(~inv));
+            }
         });
     }
 
@@ -1984,6 +2206,182 @@ inline int ComputeChartsImpl(const core::Tensor& vertices,
         out_ptr[f] = root_cid_ptr[state_ptr[f] >> 1];
     });
     return static_cast<int>(num_charts);
+}
+
+// ============================================================================
+// ComputeVertexNormalsCrease (crease-angle splitting + angle-weighted normals)
+// ============================================================================
+inline void ComputeVertexNormalsCreaseImpl(
+        const core::Tensor& vertices,
+        const core::Tensor& triangles,
+        double crease_angle_deg,
+        core::Tensor& new_triangles,
+        core::Tensor& vertex_gather_indices,
+        core::Tensor& vertex_normals) {
+    const core::Device device = vertices.GetDevice();
+    const core::Dtype vert_dtype = vertices.GetDtype();
+    const core::Dtype tri_dtype = triangles.GetDtype();
+    const int64_t num_tris = triangles.GetLength();
+    if (num_tris == 0) {
+        new_triangles = triangles.Clone();
+        vertex_gather_indices =
+                core::Tensor::Arange(0, vertices.GetLength(), 1, core::Int64,
+                                     device);
+        vertex_normals =
+                core::Tensor::Zeros({vertices.GetLength(), 3}, vert_dtype,
+                                    device);
+        return;
+    }
+
+    core::Tensor verts_f64 = vertices.To(core::Float64).Contiguous();
+    core::Tensor tris_i32 = triangles.To(core::Int32).Contiguous();
+    const double* verts_ptr = verts_f64.GetDataPtr<double>();
+    const int32_t* tris_ptr = tris_i32.GetDataPtr<int32_t>();
+
+    // Unit face normals
+    core::Tensor unit_fn({num_tris, 3}, core::Float64, device);
+    double* fn_ptr = unit_fn.GetDataPtr<double>();
+    core::ParallelFor(device, num_tris, [=] OPEN3D_DEVICE(int64_t f) {
+        const double* p0 = verts_ptr + 3 * tris_ptr[3 * f];
+        const double* p1 = verts_ptr + 3 * tris_ptr[3 * f + 1];
+        const double* p2 = verts_ptr + 3 * tris_ptr[3 * f + 2];
+        const double e1x = p1[0] - p0[0], e1y = p1[1] - p0[1],
+                     e1z = p1[2] - p0[2];
+        const double e2x = p2[0] - p0[0], e2y = p2[1] - p0[1],
+                     e2z = p2[2] - p0[2];
+        double nx = e1y * e2z - e1z * e2y;
+        double ny = e1z * e2x - e1x * e2z;
+        double nz = e1x * e2y - e1y * e2x;
+        const double norm = sqrt(nx * nx + ny * ny + nz * nz);
+        if (norm > 1e-18) {
+            nx /= norm;
+            ny /= norm;
+            nz /= norm;
+        } else {
+            nx = 0.0;
+            ny = 0.0;
+            nz = 0.0;
+        }
+        fn_ptr[3 * f] = nx;
+        fn_ptr[3 * f + 1] = ny;
+        fn_ptr[3 * f + 2] = nz;
+    });
+
+    EdgeCSR csr = BuildEdgeCSR(device, tris_ptr, num_tris);
+    const int64_t num_edges = csr.num_edges;
+    const int32_t* off_ptr = csr.edge2corner_offsets.GetDataPtr<int32_t>();
+    const int32_t* val_ptr = csr.edge2corner_val.GetDataPtr<int32_t>();
+
+    const double cos_thresh =
+            std::cos(crease_angle_deg * 3.14159265358979323846 / 180.0);
+
+    core::Tensor uf_u({2 * num_edges}, core::Int32, device);
+    core::Tensor uf_v({2 * num_edges}, core::Int32, device);
+    int32_t* uf_u_ptr = uf_u.GetDataPtr<int32_t>();
+    int32_t* uf_v_ptr = uf_v.GetDataPtr<int32_t>();
+
+    core::ParallelFor(device, num_edges, [=] OPEN3D_DEVICE(int64_t eid) {
+        const int32_t s = off_ptr[eid];
+        const int32_t e = off_ptr[eid + 1];
+        if (e - s != 2) {
+            uf_u_ptr[2 * eid] = -1;
+            uf_v_ptr[2 * eid] = -1;
+            uf_u_ptr[2 * eid + 1] = -1;
+            uf_v_ptr[2 * eid + 1] = -1;
+            return;
+        }
+        const int32_t c0 = val_ptr[s];
+        const int32_t c1 = val_ptr[s + 1];
+        const int32_t f0 = c0 / 3, k0 = c0 % 3;
+        const int32_t f1 = c1 / 3, k1 = c1 % 3;
+        const double dot = fn_ptr[3 * f0] * fn_ptr[3 * f1] +
+                           fn_ptr[3 * f0 + 1] * fn_ptr[3 * f1 + 1] +
+                           fn_ptr[3 * f0 + 2] * fn_ptr[3 * f1 + 2];
+        if (dot < cos_thresh) {
+            uf_u_ptr[2 * eid] = -1;
+            uf_v_ptr[2 * eid] = -1;
+            uf_u_ptr[2 * eid + 1] = -1;
+            uf_v_ptr[2 * eid + 1] = -1;
+            return;
+        }
+        const int32_t n0 = 3 * f0 + ((k0 + 1) % 3);
+        const int32_t n1 = 3 * f1 + ((k1 + 1) % 3);
+        if (tris_ptr[c0] == tris_ptr[c1]) {
+            uf_u_ptr[2 * eid] = c0;
+            uf_v_ptr[2 * eid] = c1;
+            uf_u_ptr[2 * eid + 1] = n0;
+            uf_v_ptr[2 * eid + 1] = n1;
+        } else {
+            uf_u_ptr[2 * eid] = c0;
+            uf_v_ptr[2 * eid] = n1;
+            uf_u_ptr[2 * eid + 1] = n0;
+            uf_v_ptr[2 * eid + 1] = c1;
+        }
+    });
+
+    const int64_t num_corners = 3 * num_tris;
+    core::Tensor uf_state({num_corners}, core::UInt32, device);
+    uint32_t* state_ptr = uf_state.GetDataPtr<uint32_t>();
+    SolveSignedUnionFind<false>(device, state_ptr, num_corners, uf_u_ptr,
+                                uf_v_ptr, nullptr, 2 * num_edges);
+
+    core::Tensor is_root({num_corners}, core::Int32, device);
+    int32_t* is_root_ptr = is_root.GetDataPtr<int32_t>();
+    core::ParallelFor(device, num_corners, [=] OPEN3D_DEVICE(int64_t c) {
+        is_root_ptr[c] =
+                ((state_ptr[c] >> 1) == static_cast<uint32_t>(c)) ? 1 : 0;
+    });
+
+    core::Tensor root_vid({num_corners}, core::Int32, device);
+    int32_t* root_vid_ptr = root_vid.GetDataPtr<int32_t>();
+    const int64_t num_new_verts =
+            ExclusiveScanInt32(device, is_root_ptr, root_vid_ptr, num_corners);
+
+    vertex_gather_indices = core::Tensor({num_new_verts}, core::Int64, device);
+    int64_t* gather_ptr = vertex_gather_indices.GetDataPtr<int64_t>();
+    core::Tensor new_tris_i32({num_tris, 3}, core::Int32, device);
+    int32_t* new_tris_ptr = new_tris_i32.GetDataPtr<int32_t>();
+
+    core::ParallelFor(device, num_corners, [=] OPEN3D_DEVICE(int64_t c) {
+        const uint32_t r = state_ptr[c] >> 1;
+        const int32_t vid = root_vid_ptr[r];
+        new_tris_ptr[c] = vid;
+        if (is_root_ptr[c] != 0) {
+            gather_ptr[vid] = static_cast<int64_t>(tris_ptr[c]);
+        }
+    });
+
+    core::Tensor vn_f64 =
+            core::Tensor::Zeros({num_new_verts, 3}, core::Float64, device);
+    double* vn_ptr = vn_f64.GetDataPtr<double>();
+
+    core::ParallelFor(device, num_corners, [=] OPEN3D_DEVICE(int64_t c) {
+        const int64_t f = c / 3;
+        const int64_t k = c % 3;
+        const double* pk = verts_ptr + 3 * tris_ptr[c];
+        const double* pnext = verts_ptr + 3 * tris_ptr[3 * f + ((k + 1) % 3)];
+        const double* pprev = verts_ptr + 3 * tris_ptr[3 * f + ((k + 2) % 3)];
+        const double e1x = pnext[0] - pk[0], e1y = pnext[1] - pk[1],
+                     e1z = pnext[2] - pk[2];
+        const double e2x = pprev[0] - pk[0], e2y = pprev[1] - pk[1],
+                     e2z = pprev[2] - pk[2];
+        const double l1 = sqrt(e1x * e1x + e1y * e1y + e1z * e1z);
+        const double l2 = sqrt(e2x * e2x + e2y * e2y + e2z * e2z);
+        if (l1 <= 1e-18 || l2 <= 1e-18) return;
+        const double dot =
+                DevClamp((e1x * e2x + e1y * e2y + e1z * e2z) / (l1 * l2), -1.0,
+                         1.0);
+        const double angle = acos(dot);
+        const int32_t vid = new_tris_ptr[c];
+        AtomicFetchAddF64(&vn_ptr[3 * vid], angle * fn_ptr[3 * f]);
+        AtomicFetchAddF64(&vn_ptr[3 * vid + 1], angle * fn_ptr[3 * f + 1]);
+        AtomicFetchAddF64(&vn_ptr[3 * vid + 2], angle * fn_ptr[3 * f + 2]);
+    });
+
+    new_triangles = (tri_dtype == core::Int32) ? new_tris_i32
+                                               : new_tris_i32.To(tri_dtype);
+    vertex_normals =
+            (vert_dtype == core::Float64) ? vn_f64 : vn_f64.To(vert_dtype);
 }
 
 }  // namespace impl
@@ -2064,6 +2462,17 @@ int TMESH_FN(ComputeCharts)(const core::Tensor& vertices,
             vertices, triangles, threshold_cone_half_angle_rad,
             refine_iterations, global_iterations, smooth_strength,
             area_penalty_weight, perimeter_area_ratio_weight, chart_ids);
+}
+
+void TMESH_FN(ComputeVertexNormalsCrease)(const core::Tensor& vertices,
+                                          const core::Tensor& triangles,
+                                          double crease_angle_deg,
+                                          core::Tensor& new_triangles,
+                                          core::Tensor& vertex_gather_indices,
+                                          core::Tensor& vertex_normals) {
+    impl::ComputeVertexNormalsCreaseImpl(vertices, triangles, crease_angle_deg,
+                                         new_triangles, vertex_gather_indices,
+                                         vertex_normals);
 }
 
 #undef TMESH_FN

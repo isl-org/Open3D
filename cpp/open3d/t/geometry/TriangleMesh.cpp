@@ -286,7 +286,8 @@ TriangleMesh &TriangleMesh::ComputeTriangleNormals(bool normalized) {
     return *this;
 }
 
-TriangleMesh &TriangleMesh::ComputeVertexNormals(bool normalized) {
+TriangleMesh &TriangleMesh::ComputeVertexNormals(bool normalized,
+                                                 double crease_angle_deg) {
     if (IsEmpty()) {
         utility::LogWarning("TriangleMesh is empty.");
         return *this;
@@ -294,6 +295,51 @@ TriangleMesh &TriangleMesh::ComputeVertexNormals(bool normalized) {
 
     if (!HasTriangleIndices()) {
         utility::LogWarning("TriangleMesh has no triangle indices.");
+        return *this;
+    }
+
+    if (crease_angle_deg > 0.0 && crease_angle_deg < 180.0) {
+        GetVertexAttr().AssertSizeSynchronized();
+        core::Tensor verts = GetVertexPositions().Contiguous();
+        core::Tensor tris = GetTriangleIndices().Contiguous();
+        core::Tensor new_tris, gather_idx, vertex_normals;
+
+        if (IsCPU()) {
+            kernel::trianglemesh::ComputeVertexNormalsCreaseCPU(
+                    verts, tris, crease_angle_deg, new_tris, gather_idx,
+                    vertex_normals);
+        } else if (IsCUDA()) {
+#ifdef BUILD_CUDA_MODULE
+            kernel::trianglemesh::ComputeVertexNormalsCreaseCUDA(
+                    verts, tris, crease_angle_deg, new_tris, gather_idx,
+                    vertex_normals);
+#else
+            utility::LogError(
+                    "Not compiled with CUDA, but CUDA device is used.");
+#endif
+        } else if (IsSYCL()) {
+#ifdef BUILD_SYCL_MODULE
+            kernel::trianglemesh::ComputeVertexNormalsCreaseSYCL(
+                    verts, tris, crease_angle_deg, new_tris, gather_idx,
+                    vertex_normals);
+#else
+            utility::LogError(
+                    "Not compiled with SYCL, but SYCL device is used.");
+#endif
+        } else {
+            utility::LogError("Unimplemented device");
+        }
+
+        SetTriangleIndices(new_tris);
+        for (auto item : GetVertexAttr()) {
+            if (item.first != "normals") {
+                SetVertexAttr(item.first, item.second.IndexGet({gather_idx}));
+            }
+        }
+        SetVertexNormals(vertex_normals);
+        if (normalized) {
+            NormalizeNormals();
+        }
         return *this;
     }
 

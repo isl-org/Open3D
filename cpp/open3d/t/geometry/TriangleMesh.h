@@ -723,8 +723,16 @@ public:
     TriangleMesh &ComputeTriangleNormals(bool normalized = true);
 
     /// \brief Function to compute vertex normals, usually called before
-    /// rendering.
-    TriangleMesh &ComputeVertexNormals(bool normalized = true);
+    /// rendering. When \p crease_angle_deg is in (0, 180), vertices are split
+    /// along sharp creases where adjacent face normals diverge by more than
+    /// \p crease_angle_deg degrees, and normals are interior-angle weighted.
+    ///
+    /// Based on:
+    /// - Thurmer & Wuthrich, "Computing Vertex Normals from Polygonal Facets",
+    ///   Journal of Graphics Tools (1998)
+    /// - Hoppe et al., "Piecewise Smooth Surface Reconstruction", SIGGRAPH (1994)
+    TriangleMesh &ComputeVertexNormals(bool normalized = true,
+                                       double crease_angle_deg = 180.0);
 
     /// \brief Function that computes the surface area of the mesh, i.e. the sum
     /// of the individual triangle surfaces.
@@ -819,6 +827,16 @@ public:
     /// Function to simplify mesh using parallel non-manifold Quadric Error
     /// Metric Decimation.
     ///
+    /// Based on:
+    /// - Garland & Heckbert, "Surface Simplification Using Quadric Error
+    ///   Metrics", SIGGRAPH (1997)
+    /// - Dey et al., "Topology Preserving Edge Contraction", Publ. Inst. Math.
+    ///   (1999) (link-condition guard)
+    /// - Lo, "Generating Quadrilateral Elements on Plane and over Curved
+    ///   Surfaces", Computers & Structures (1989) (equilateral shape metric)
+    /// - Xiang et al., "TRELLIS.2", arXiv:2512.14692 (2025) (CuMesh parallel
+    ///   independent-set matching)
+    ///
     /// \param target_reduction The factor of triangles to delete, i.e.,
     /// setting this to 0.9 will return a mesh with about 10% of the original
     /// triangle count.
@@ -829,7 +847,9 @@ public:
                                            bool preserve_volume = false) const;
 
     /// Function to simplify mesh using parallel non-manifold Quadric Error
-    /// Metric Decimation with link-condition and edge/sliver regularization.
+    /// Metric Decimation with link-condition (Dey et al., 1999) and
+    /// edge/sliver regularization (Garland & Heckbert, 1997; Lo, 1989;
+    /// Xiang et al., 2025).
     TriangleMesh SimplifyQuadricDecimation(
             int64_t target_number_of_triangles,
             double maximum_error = std::numeric_limits<double>::infinity(),
@@ -1086,26 +1106,35 @@ public:
     /// returns immediately. \return The reference to itself.
     TriangleMesh RemoveNonManifoldEdges();
 
-    /// Removes duplicated and degenerate triangles (area <= area_eps).
+    /// Removes duplicated and degenerate triangles (area <= area_eps) using
+    /// SplitMix64 canonical key hashing (Steele et al., OOPSLA 2014) and
+    /// parallel sort-scan (Blelloch, 1990; Merrill & Grimshaw, 2010).
     TriangleMesh &RemoveDuplicatedTriangles(double area_eps = 1e-14);
 
     /// Repairs non-manifold edges non-destructively by splitting vertex
-    /// neighborhoods across manifold sheets.
+    /// neighborhoods across manifold sheets using parallel Hook-and-Compress
+    /// Union-Find (Shiloach & Vishkin, J. Algorithms 1982; Jayanti & Tarjan,
+    /// PODC 2016; Xiang et al., arXiv:2512.14692, 2025).
     TriangleMesh &RepairNonManifoldEdges();
 
     /// Removes connected components smaller than min_area or min_faces,
-    /// retaining the largest component if all fall below threshold.
+    /// retaining the largest component if all fall below threshold
+    /// (Shiloach & Vishkin, J. Algorithms 1982).
     TriangleMesh &RemoveSmallConnectedComponents(
             double min_area = 1e-5,
             int64_t min_faces = 0,
             bool remove_unreferenced = true);
 
-    /// Unifies triangle winding orientations consistently across components.
+    /// Unifies triangle winding orientations consistently across components via
+    /// signed Hook-and-Compress parity propagation (Shiloach & Vishkin, 1982;
+    /// Xiang et al., arXiv:2512.14692, 2025), closed-shell signed volume, and
+    /// optional reference normals for open shells.
     TriangleMesh &OrientTriangles(
             const core::Tensor &ref_face_normals = core::Tensor());
 
     /// Partitions faces into normal-cone charts and stores "chart_ids" Int32
-    /// triangle attribute.
+    /// triangle attribute (Garland et al., I3D 2001; Sander et al., SGP 2003;
+    /// Xiang et al., arXiv:2512.14692, 2025).
     int ComputeCharts(double threshold_cone_half_angle_rad = M_PI / 2.0,
                       int refine_iterations = 0,
                       int global_iterations = 1,

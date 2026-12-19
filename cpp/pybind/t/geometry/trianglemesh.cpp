@@ -197,8 +197,11 @@ void pybind_trianglemesh_definitions(py::module& m) {
     triangle_mesh.def("compute_vertex_normals",
                       &TriangleMesh::ComputeVertexNormals,
                       "Function to compute vertex normals, usually called "
-                      "before rendering.",
-                      "normalized"_a = true);
+                      "before rendering. When crease_angle_deg is in (0, 180), "
+                      "splits vertices along sharp creases and computes "
+                      "interior-angle-weighted normals (Thurmer & Wuthrich, "
+                      "J. Graphics Tools 1998; Hoppe et al., SIGGRAPH 1994).",
+                      "normalized"_a = true, "crease_angle_deg"_a = 180.0);
 
     triangle_mesh.def(
             "get_surface_area", &TriangleMesh::GetSurfaceArea,
@@ -652,7 +655,8 @@ This example shows how to convert a mesh to a signed distance field (SDF) and ba
                     &TriangleMesh::SimplifyQuadricDecimation, py::const_),
             "target_reduction"_a, "preserve_volume"_a = false,
             py::call_guard<py::gil_scoped_release>(),
-            R"(Function to simplify mesh using parallel non-manifold Quadric Error Metric Decimation.
+            R"(Function to simplify mesh using parallel non-manifold Quadric Error Metric Decimation
+(Garland & Heckbert, SIGGRAPH 1997; Dey et al., Publ. Inst. Math. 1999; Lo, Comput. Struct. 1989; Xiang et al., arXiv:2512.14692, 2025).
 
 Args:
     target_reduction (float): The factor of triangles to delete, i.e., setting
@@ -672,7 +676,8 @@ Returns:
             "boundary_weight"_a = 10.0, "lambda_edge_length"_a = 1e-2,
             "lambda_skinny"_a = 1e-3, "max_passes"_a = 64,
             py::call_guard<py::gil_scoped_release>(),
-            R"(Function to simplify mesh using parallel non-manifold Quadric Error Metric Decimation with link-condition and edge/sliver regularization.
+            R"(Function to simplify mesh using parallel non-manifold Quadric Error Metric Decimation with link-condition and edge/sliver regularization
+(Garland & Heckbert, SIGGRAPH 1997; Dey et al., Publ. Inst. Math. 1999; Lo, Comput. Struct. 1989; Xiang et al., arXiv:2512.14692, 2025).
 
 Returns:
     Simplified TriangleMesh.)");
@@ -1135,12 +1140,12 @@ Returns:
             "remove_duplicated_triangles",
             &TriangleMesh::RemoveDuplicatedTriangles, "area_eps"_a = 1e-14,
             py::call_guard<py::gil_scoped_release>(),
-            R"(Removes duplicated and degenerate triangles in-place.)");
+            R"(Removes duplicated and degenerate triangles in-place (Steele et al., OOPSLA 2014; Blelloch, 1990; Merrill & Grimshaw, 2010).)");
 
     triangle_mesh.def(
             "repair_non_manifold_edges", &TriangleMesh::RepairNonManifoldEdges,
             py::call_guard<py::gil_scoped_release>(),
-            R"(Non-destructively splits non-manifold edges into manifold sheets in-place.)");
+            R"(Non-destructively splits non-manifold edges into manifold sheets in-place (Shiloach & Vishkin, J. Algorithms 1982; Jayanti & Tarjan, PODC 2016; Xiang et al., arXiv:2512.14692, 2025).)");
 
     triangle_mesh.def(
             "remove_small_connected_components",
@@ -1148,7 +1153,7 @@ Returns:
             "min_area"_a = 1e-5, "min_faces"_a = 0,
             "remove_unreferenced"_a = true,
             py::call_guard<py::gil_scoped_release>(),
-            R"(Removes small connected components in-place, keeping the largest component if all fall below threshold.)");
+            R"(Removes small connected components in-place, keeping the largest component if all fall below threshold (Shiloach & Vishkin, J. Algorithms 1982).)");
 
     triangle_mesh.def(
             "orient_triangles",
@@ -1161,7 +1166,7 @@ Returns:
             },
             "ref_face_normals"_a = py::none(),
             py::call_guard<py::gil_scoped_release>(),
-            R"(Unifies triangle winding orientations consistently across components in-place.)");
+            R"(Unifies triangle winding orientations consistently across components in-place (Shiloach & Vishkin, 1982; Xiang et al., arXiv:2512.14692, 2025).)");
 
     triangle_mesh.def(
             "compute_charts", &TriangleMesh::ComputeCharts,
@@ -1170,7 +1175,7 @@ Returns:
             "smooth_strength"_a = 1.0, "area_penalty_weight"_a = 1e-3,
             "perimeter_area_ratio_weight"_a = 1e-4,
             py::call_guard<py::gil_scoped_release>(),
-            R"(Partitions faces into normal-cone charts and stores 'chart_ids' triangle attribute.)");
+            R"(Partitions faces into normal-cone charts and stores 'chart_ids' triangle attribute (Garland et al., I3D 2001; Sander et al., SGP 2003; Xiang et al., arXiv:2512.14692, 2025).)");
 
     triangle_mesh.def(
             "compute_triangle_areas", &TriangleMesh::ComputeTriangleAreas,
