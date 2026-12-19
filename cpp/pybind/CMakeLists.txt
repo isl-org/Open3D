@@ -248,6 +248,50 @@ add_custom_target(pip-package
     DEPENDS python-package
 )
 
+# An imported libOpen3D can have different RealSense settings than this build.
+if(APPLE AND OPEN3D_USE_INSTALLED_LIBRARY)
+    get_target_property(_installed_open3d Open3D::Open3D LOCATION)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_installed_open3d}")
+    execute_process(COMMAND otool -arch all -L "${_installed_open3d}"
+                    OUTPUT_VARIABLE _open3d_deps COMMAND_ERROR_IS_FATAL ANY)
+    string(REGEX MATCH "libusb-1[.]0([.]0)?[.]dylib" _wheel_libusb "${_open3d_deps}")
+elseif(APPLE AND BUILD_LIBREALSENSE AND NOT USE_SYSTEM_LIBREALSENSE)
+    set(_wheel_libusb ON)
+endif()
+
+# Homebrew's libusb may require a newer macOS than the wheel supports.
+# Build a shared copy for the wheel's deployment target and architectures.
+if(_wheel_libusb)
+    include(ExternalProject)
+    set(_libusb_archive libusb-1.0.30.tar.bz2)
+    set(_libusb_prefix "${CMAKE_CURRENT_BINARY_DIR}/wheel-libusb")
+    set(_libusb_cflags "-O2 -mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}")
+    foreach(arch IN LISTS CMAKE_OSX_ARCHITECTURES)
+        string(APPEND _libusb_cflags " -arch ${arch}")
+    endforeach()
+    ExternalProject_Add(
+        ext_wheel_libusb
+        PREFIX "${_libusb_prefix}"
+        EXCLUDE_FROM_ALL ON
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE  # Preserve generated Autotools file order.
+        URL https://github.com/libusb/libusb/releases/download/v1.0.30/${_libusb_archive}
+        URL_HASH SHA256=fea36f34f9156400209595e300840767ab1a385ede1dc7ee893015aea9c6dbaf
+        DOWNLOAD_DIR "${OPEN3D_THIRD_PARTY_DOWNLOAD_DIR}/libusb"
+        CONFIGURE_COMMAND <SOURCE_DIR>/configure --prefix=<INSTALL_DIR> --disable-static
+            "CC=${CMAKE_C_COMPILER}" "CFLAGS=${_libusb_cflags}"
+        BUILD_COMMAND make
+        INSTALL_COMMAND make install
+            COMMAND ${CMAKE_COMMAND} -E copy <SOURCE_DIR>/COPYING <SOURCE_DIR>/AUTHORS
+                <DOWNLOAD_DIR>/${_libusb_archive} <INSTALL_DIR>/
+    )
+    add_custom_target(package-macos-wheel-runtime
+        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/package_macos_wheel_runtime.sh"
+            "${PYTHON_PACKAGE_DST_DIR}/open3d" "${_libusb_prefix}" "${_libusb_archive}"
+        DEPENDS python-package ext_wheel_libusb
+        VERBATIM)
+    add_dependencies(pip-package package-macos-wheel-runtime)
+endif()
+
 # Use `make install-pip-package` to install pip wheel package to the current
 # python environment.
 add_custom_target(install-pip-package

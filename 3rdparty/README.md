@@ -89,6 +89,10 @@ A cross-platform library for capturing data from the Intel RealSense F200,
 SR300, R200 and L500 cameras
 https://github.com/IntelRealSense/librealsense
 --------------------------------------------------------------------------------
+libusb                      1.0.30                             LGPL-2.1-or-later
+USB runtime for macOS Python wheels linked to libusb through RealSense.
+https://github.com/libusb/libusb
+--------------------------------------------------------------------------------
 libzmq                      4.3.3         LGPLv3 + static link exception license
 ZeroMQ is a high-performance asynchronous messaging library
 https://github.com/zeromq/libzmq
