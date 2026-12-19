@@ -113,6 +113,38 @@ TEST_P(FeaturePermuteDevices, ComputeFPFHFeature) {
                                                   1e-4, 1e-4));
 }
 
+// A Float32 unit normal parallel to the point pair direction makes the cosine
+// round to slightly above 1. The pair feature must still pick the same frame
+// origin as the legacy implementation instead of comparing NaN angles.
+TEST_P(FeaturePermuteDevices, ComputeFPFHFeatureNormalParallelToPair) {
+    core::Device device = GetParam();
+    // HybridSearch (used by ComputeFPFHFeature) is unsupported on SYCL CPU.
+    if (core::sy::IsCPUDevice(device)) GTEST_SKIP();
+
+    const float pair_norm = std::sqrt(18.0f);
+    const float inv_sqrt2 = 1.0f / std::sqrt(2.0f);
+    const std::vector<float> points{0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 4.0f};
+    const std::vector<float> normals{
+            inv_sqrt2,        -inv_sqrt2,       0.0f,
+            1.0f / pair_norm, 1.0f / pair_norm, 4.0f / pair_norm};
+
+    t::geometry::PointCloud pcd(
+            core::Tensor(points, {2, 3}, core::Float32, device));
+    pcd.SetPointNormals(core::Tensor(normals, {2, 3}, core::Float32, device));
+    const open3d::geometry::PointCloud pcd_legacy = pcd.ToLegacy();
+
+    const auto fpfh = pipelines::registration::ComputeFPFHFeature(
+            pcd_legacy, geometry::KDTreeSearchParamHybrid(10.0, 100));
+    const auto fpfh_t =
+            t::pipelines::registration::ComputeFPFHFeature(pcd, 100, 10.0);
+
+    EXPECT_TRUE(fpfh_t.AllClose(
+            core::eigen_converter::EigenMatrixToTensor(fpfh->data_)
+                    .T()
+                    .To(fpfh_t.GetDevice(), fpfh_t.GetDtype()),
+            1e-4, 1e-4));
+}
+
 TEST_P(FeaturePermuteDevices, CorrespondencesFromFeatures) {
     core::Device device = GetParam();
     // HybridSearch (used by ComputeFPFHFeature) is unsupported on SYCL CPU.
