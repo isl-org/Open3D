@@ -1271,15 +1271,6 @@ OPEN3D_HOST_DEVICE inline bool SolveQuadric3x3(const Quadric3d& Q,
     const double a22 = Q.q[7] + reg;
     const double b0 = -Q.q[3], b1 = -Q.q[6], b2 = -Q.q[8];
 
-    const double mx = 0.5 * (p_u[0] + p_v[0]);
-    const double my = 0.5 * (p_u[1] + p_v[1]);
-    const double mz = 0.5 * (p_u[2] + p_v[2]);
-    // Regularize around edge midpoint m so rank-1/rank-2 (planar/crease)
-    // quadrics do not drift toward the world origin.
-    const double r0 = b0 - (Q.q[0] * mx + Q.q[1] * my + Q.q[2] * mz);
-    const double r1 = b1 - (Q.q[1] * mx + Q.q[4] * my + Q.q[5] * mz);
-    const double r2 = b2 - (Q.q[2] * mx + Q.q[5] * my + Q.q[7] * mz);
-
     const double c00 = a11 * a22 - a12 * a12;
     const double c01 = a02 * a12 - a01 * a22;
     const double c02 = a01 * a12 - a02 * a11;
@@ -1290,17 +1281,18 @@ OPEN3D_HOST_DEVICE inline bool SolveQuadric3x3(const Quadric3d& Q,
         const double c11 = a00 * a22 - a02 * a02;
         const double c12 = a01 * a02 - a00 * a12;
         const double c22 = a00 * a11 - a01 * a01;
-        const double dx_m = (c00 * r0 + c01 * r1 + c02 * r2) * inv;
-        const double dy_m = (c01 * r0 + c11 * r1 + c12 * r2) * inv;
-        const double dz_m = (c02 * r0 + c12 * r1 + c22 * r2) * inv;
-        const double x = mx + dx_m;
-        const double y = my + dy_m;
-        const double z = mz + dz_m;
+        const double x = (c00 * b0 + c01 * b1 + c02 * b2) * inv;
+        const double y = (c01 * b0 + c11 * b1 + c12 * b2) * inv;
+        const double z = (c02 * b0 + c12 * b1 + c22 * b2) * inv;
         // Guard against wild extrapolation far outside the edge bounding box.
         const double dx = p_v[0] - p_u[0], dy = p_v[1] - p_u[1],
                      dz = p_v[2] - p_u[2];
         const double elen2 = dx * dx + dy * dy + dz * dz;
-        const double d2 = dx_m * dx_m + dy_m * dy_m + dz_m * dz_m;
+        const double mx = 0.5 * (p_u[0] + p_v[0]);
+        const double my = 0.5 * (p_u[1] + p_v[1]);
+        const double mz = 0.5 * (p_u[2] + p_v[2]);
+        const double d2 = (x - mx) * (x - mx) + (y - my) * (y - my) +
+                          (z - mz) * (z - mz);
         if (d2 <= 4.0 * DevMax(elen2, 1e-12)) {
             p_out[0] = x;
             p_out[1] = y;
@@ -1311,6 +1303,9 @@ OPEN3D_HOST_DEVICE inline bool SolveQuadric3x3(const Quadric3d& Q,
     }
 
     // Fallback: best of u, v, midpoint.
+    const double mx = 0.5 * (p_u[0] + p_v[0]);
+    const double my = 0.5 * (p_u[1] + p_v[1]);
+    const double mz = 0.5 * (p_u[2] + p_v[2]);
     const double eu = DevMax(0.0, EvalQuadric(Q, p_u[0], p_u[1], p_u[2]));
     const double ev = DevMax(0.0, EvalQuadric(Q, p_v[0], p_v[1], p_v[2]));
     const double em = DevMax(0.0, EvalQuadric(Q, mx, my, mz));
@@ -1414,82 +1409,29 @@ inline std::pair<core::Tensor, core::Tensor> SimplifyQuadricDecimationImpl(
                           [=] OPEN3D_DEVICE(int64_t eid) {
                               const int32_t s = off_ptr[eid];
                               const int32_t e = off_ptr[eid + 1];
-                              const int32_t deg = e - s;
-                              if (deg != 1 && deg != 2) return;
+                              if (e - s != 1) return;
                               const int32_t u = ep_ptr[2 * eid];
                               const int32_t v = ep_ptr[2 * eid + 1];
+                              bnd_ptr[u] = 1;
+                              bnd_ptr[v] = 1;
+                              const int32_t f = val_ptr[s] / 3;
+                              const int32_t i0 = tris_ptr[3 * f];
+                              const int32_t i1 = tris_ptr[3 * f + 1];
+                              const int32_t i2 = tris_ptr[3 * f + 2];
+                              const double* p0 = pos_ptr + 3 * i0;
+                              const double* p1 = pos_ptr + 3 * i1;
+                              const double* p2 = pos_ptr + 3 * i2;
+                              const double fnx = (p1[1] - p0[1]) * (p2[2] - p0[2]) -
+                                                 (p1[2] - p0[2]) * (p2[1] - p0[1]);
+                              const double fny = (p1[2] - p0[2]) * (p2[0] - p0[0]) -
+                                                 (p1[0] - p0[0]) * (p2[2] - p0[2]);
+                              const double fnz = (p1[0] - p0[0]) * (p2[1] - p0[1]) -
+                                                 (p1[1] - p0[1]) * (p2[0] - p0[0]);
                               const double* pu = pos_ptr + 3 * u;
                               const double* pv = pos_ptr + 3 * v;
                               const double ex = pv[0] - pu[0],
                                            ey = pv[1] - pu[1],
                                            ez = pv[2] - pu[2];
-                              const double elen2 = ex * ex + ey * ey + ez * ez;
-                              if (elen2 <= 1e-18) return;
-
-                              auto tri_normal = [&](int32_t f, double& nx,
-                                                    double& ny, double& nz) {
-                                  const double* p0 =
-                                          pos_ptr + 3 * tris_ptr[3 * f];
-                                  const double* p1 =
-                                          pos_ptr + 3 * tris_ptr[3 * f + 1];
-                                  const double* p2 =
-                                          pos_ptr + 3 * tris_ptr[3 * f + 2];
-                                  nx = (p1[1] - p0[1]) * (p2[2] - p0[2]) -
-                                       (p1[2] - p0[2]) * (p2[1] - p0[1]);
-                                  ny = (p1[2] - p0[2]) * (p2[0] - p0[0]) -
-                                       (p1[0] - p0[0]) * (p2[2] - p0[2]);
-                                  nz = (p1[0] - p0[0]) * (p2[1] - p0[1]) -
-                                       (p1[1] - p0[1]) * (p2[0] - p0[0]);
-                                  const double n =
-                                          sqrt(nx * nx + ny * ny + nz * nz);
-                                  if (n <= 1e-18) return false;
-                                  nx /= n;
-                                  ny /= n;
-                                  nz /= n;
-                                  return true;
-                              };
-
-                              double fnx = 0.0, fny = 0.0, fnz = 0.0;
-                              double w = 0.0;
-                              if (deg == 1) {
-                                  bnd_ptr[u] = 1;
-                                  bnd_ptr[v] = 1;
-                                  if (!tri_normal(val_ptr[s] / 3, fnx, fny,
-                                                  fnz)) {
-                                      return;
-                                  }
-                                  w = boundary_weight * elen2;
-                              } else {
-                                  double n0x, n0y, n0z, n1x, n1y, n1z;
-                                  if (!tri_normal(val_ptr[s] / 3, n0x, n0y,
-                                                  n0z) ||
-                                      !tri_normal(val_ptr[s + 1] / 3, n1x, n1y,
-                                                  n1z)) {
-                                      return;
-                                  }
-                                  const double dot = n0x * n1x + n0y * n1y +
-                                                     n0z * n1z;
-                                  // Dihedral angle > 35 deg (cos(35 deg) ~= 0.81915)
-                                  if (dot >= 0.819152 || dot <= -0.999) {
-                                      return;
-                                  }
-                                  fnx = n0x + n1x;
-                                  fny = n0y + n1y;
-                                  fnz = n0z + n1z;
-                                  const double fn =
-                                          sqrt(fnx * fnx + fny * fny +
-                                               fnz * fnz);
-                                  if (fn <= 1e-12) {
-                                      fnx = n0x;
-                                      fny = n0y;
-                                      fnz = n0z;
-                                  } else {
-                                      fnx /= fn;
-                                      fny /= fn;
-                                      fnz /= fn;
-                                  }
-                                  w = elen2;
-                              }
                               double bnx = ey * fnz - ez * fny;
                               double bny = ez * fnx - ex * fnz;
                               double bnz = ex * fny - ey * fnx;
@@ -1499,6 +1441,8 @@ inline std::pair<core::Tensor, core::Tensor> SimplifyQuadricDecimationImpl(
                               bnx /= bn;
                               bny /= bn;
                               bnz /= bn;
+                              const double elen2 = ex * ex + ey * ey + ez * ez;
+                              const double w = boundary_weight * elen2;
                               const double d =
                                       -(bnx * pu[0] + bny * pu[1] + bnz * pu[2]);
                               const double vals[10] = {
@@ -1782,8 +1726,8 @@ inline std::pair<core::Tensor, core::Tensor> SimplifyQuadricDecimationImpl(
             if (cur_thresh >= maximum_error) {
                 break;
             }
-            pass_thresh = (pass_thresh * 2.0 < maximum_error)
-                                  ? pass_thresh * 2.0
+            pass_thresh = (pass_thresh * 10.0 < maximum_error)
+                                  ? pass_thresh * 10.0
                                   : maximum_error;
             continue;
         }
@@ -1842,8 +1786,8 @@ inline std::pair<core::Tensor, core::Tensor> SimplifyQuadricDecimationImpl(
         });
 
         if (num_apply * 2 * 100 < active_faces && cur_thresh < maximum_error) {
-            pass_thresh = (pass_thresh * 2.0 < maximum_error)
-                                  ? pass_thresh * 2.0
+            pass_thresh = (pass_thresh * 10.0 < maximum_error)
+                                  ? pass_thresh * 10.0
                                   : maximum_error;
         }
     }
