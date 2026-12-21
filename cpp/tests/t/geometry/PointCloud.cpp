@@ -667,6 +667,57 @@ TEST_P(PointCloudPermuteDevices, EstimateNormals) {
     EXPECT_TRUE(pcd.GetPointNormals().AllClose(normals, 1e-4, 1e-4));
 }
 
+TEST_P(PointCloudPermuteDevices, EstimateColorGradients) {
+    core::Device device = GetParam();
+
+    // A 5x5 grid on the z = 0 plane whose intensity grows by 0.1 per unit
+    // along x, so every point's color gradient is (0.1, 0, 0).
+    std::vector<double> points_data, colors_data;
+    for (int y = 0; y < 5; ++y) {
+        for (int x = 0; x < 5; ++x) {
+            double intensity = 0.2 + 0.1 * x;
+            points_data.insert(points_data.end(), {double(x), double(y), 0});
+            colors_data.insert(colors_data.end(),
+                               {intensity, intensity, intensity});
+        }
+    }
+
+    for (const core::Dtype& dtype : {core::Float32, core::Float64}) {
+        t::geometry::PointCloud pcd(
+                core::Tensor(points_data, {25, 3}, core::Float64, device)
+                        .To(dtype));
+        pcd.SetPointColors(
+                core::Tensor(colors_data, {25, 3}, core::Float64, device)
+                        .To(dtype));
+        pcd.SetPointNormals(core::Tensor::Init<double>({0, 0, 1}, device)
+                                    .To(dtype)
+                                    .Reshape({1, 3})
+                                    .Expand({25, 3})
+                                    .Contiguous());
+        core::Tensor expected = core::Tensor::Init<double>({0.1, 0, 0}, device)
+                                        .To(dtype)
+                                        .Reshape({1, 3})
+                                        .Expand({25, 3});
+
+        // Hybrid Search.
+        pcd.EstimateColorGradients(8, 1.5);
+        EXPECT_TRUE(pcd.GetPointAttr("color_gradients")
+                            .AllClose(expected, 1e-4, 1e-4));
+        pcd.RemovePointAttr("color_gradients");
+
+        // KNN Search.
+        pcd.EstimateColorGradients(8);
+        EXPECT_TRUE(pcd.GetPointAttr("color_gradients")
+                            .AllClose(expected, 1e-4, 1e-4));
+        pcd.RemovePointAttr("color_gradients");
+
+        // Radius Search.
+        pcd.EstimateColorGradients(std::nullopt, 1.5);
+        EXPECT_TRUE(pcd.GetPointAttr("color_gradients")
+                            .AllClose(expected, 1e-4, 1e-4));
+    }
+}
+
 TEST_P(PointCloudPermuteDevices, OrientNormalsToAlignWithDirection) {
     core::Device device = GetParam();
 
