@@ -838,10 +838,14 @@ void VoxelizeCUDA(const cudaStream_t& stream,
     // Prefix sum of counts to get batch splits
     {
         std::pair<void*, size_t> inclusive_scan_temp(nullptr, 0);
+        // out_batch_splits is still null during the temp size query, and
+        // arithmetic on a null pointer is undefined behavior.
+        int64_t* out_batch_splits_tail =
+                get_temp_size ? nullptr : out_batch_splits + 1;
 
         cub::DeviceScan::InclusiveSum(
                 inclusive_scan_temp.first, inclusive_scan_temp.second,
-                num_voxels_per_batch.first, out_batch_splits + 1,
+                num_voxels_per_batch.first, out_batch_splits_tail,
                 num_voxels_per_batch.second, stream);
 
         inclusive_scan_temp = mem_temp.Alloc(inclusive_scan_temp.second);
@@ -849,7 +853,7 @@ void VoxelizeCUDA(const cudaStream_t& stream,
         if (!get_temp_size) {
             cub::DeviceScan::InclusiveSum(
                     inclusive_scan_temp.first, inclusive_scan_temp.second,
-                    num_voxels_per_batch.first, out_batch_splits + 1,
+                    num_voxels_per_batch.first, out_batch_splits_tail,
                     batch_size, stream);
         }
         mem_temp.Free(inclusive_scan_temp);
@@ -906,17 +910,19 @@ void VoxelizeCUDA(const cudaStream_t& stream,
     }
     {
         std::pair<void*, size_t> inclusive_scan_temp(nullptr, 0);
+        int64_t* out_voxel_row_splits_tail =
+                get_temp_size ? nullptr : out_voxel_row_splits + 1;
 
         cub::DeviceScan::InclusiveSum(
                 inclusive_scan_temp.first, inclusive_scan_temp.second,
-                points_count.first, out_voxel_row_splits + 1, num_valid_voxels,
+                points_count.first, out_voxel_row_splits_tail, num_valid_voxels,
                 stream);
 
         inclusive_scan_temp = mem_temp.Alloc(inclusive_scan_temp.second);
         if (!get_temp_size) {
             cub::DeviceScan::InclusiveSum(
                     inclusive_scan_temp.first, inclusive_scan_temp.second,
-                    points_count.first, out_voxel_row_splits + 1,
+                    points_count.first, out_voxel_row_splits_tail,
                     num_valid_voxels, stream);
         }
         mem_temp.Free(inclusive_scan_temp);
