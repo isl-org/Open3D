@@ -200,12 +200,12 @@ __device__ bool SlabHashBackendImpl<Key, Hash, Eq>::Insert(
     bool mask = false;
 
     // > Loop when we have active lanes
-    while ((work_queue = __ballot_sync(kSyncLanesMask, lane_active))) {
+    while ((work_queue = OPEN3D_SLAB_BALLOT(kSyncLanesMask, lane_active))) {
         // 0. Restart from linked list head if last insertion is finished
         slab_ptr = (prev_work_queue != work_queue) ? kHeadSlabAddr : slab_ptr;
         uint32_t src_lane = __ffs(work_queue) - 1;
         uint32_t src_bucket =
-                __shfl_sync(kSyncLanesMask, bucket_id, src_lane, kWarpSize);
+                OPEN3D_SLAB_SHFL(kSyncLanesMask, bucket_id, src_lane);
         WarpSyncKey(key, src_lane, src_key);
 
         uint32_t slab_entry = *SlabEntryPtr(src_bucket, lane_id, slab_ptr);
@@ -250,8 +250,8 @@ __device__ bool SlabHashBackendImpl<Key, Hash, Eq>::Insert(
         // Branch 3: nothing found in this slab, goto next slab
         else {
             // broadcast next slab
-            uint32_t next_slab_ptr = __shfl_sync(kSyncLanesMask, slab_entry,
-                                                 kNextSlabPtrLaneId, kWarpSize);
+            uint32_t next_slab_ptr = OPEN3D_SLAB_SHFL(
+                    kSyncLanesMask, slab_entry, kNextSlabPtrLaneId);
 
             // Branch 3.1: next slab existing, RESTART at updated slab ptr
             if (next_slab_ptr != kEmptySlabAddr) {
@@ -304,12 +304,12 @@ __device__ Pair<buf_index_t, bool> SlabHashBackendImpl<Key, Hash, Eq>::Find(
     bool mask = false;
 
     // > Loop when we have active lanes.
-    while ((work_queue = __ballot_sync(kSyncLanesMask, lane_active))) {
+    while ((work_queue = OPEN3D_SLAB_BALLOT(kSyncLanesMask, lane_active))) {
         // 0. Restart from linked list head if the last query is finished.
         slab_ptr = (prev_work_queue != work_queue) ? kHeadSlabAddr : slab_ptr;
         uint32_t src_lane = __ffs(work_queue) - 1;
         uint32_t src_bucket =
-                __shfl_sync(kSyncLanesMask, bucket_id, src_lane, kWarpSize);
+                OPEN3D_SLAB_SHFL(kSyncLanesMask, bucket_id, src_lane);
 
         Key src_key;
         WarpSyncKey(query_key, src_lane, src_key);
@@ -323,8 +323,8 @@ __device__ Pair<buf_index_t, bool> SlabHashBackendImpl<Key, Hash, Eq>::Find(
         // 1. Found in this slab, SUCCEED.
         if (lane_found >= 0) {
             // broadcast found value
-            uint32_t found_buf_index = __shfl_sync(kSyncLanesMask, slab_entry,
-                                                   lane_found, kWarpSize);
+            uint32_t found_buf_index =
+                    OPEN3D_SLAB_SHFL(kSyncLanesMask, slab_entry, lane_found);
 
             if (lane_id == src_lane) {
                 lane_active = false;
@@ -336,8 +336,8 @@ __device__ Pair<buf_index_t, bool> SlabHashBackendImpl<Key, Hash, Eq>::Find(
         // 2. Not found in this slab.
         else {
             // Broadcast next slab: lane 31 reads 'next'.
-            uint32_t next_slab_ptr = __shfl_sync(kSyncLanesMask, slab_entry,
-                                                 kNextSlabPtrLaneId, kWarpSize);
+            uint32_t next_slab_ptr = OPEN3D_SLAB_SHFL(
+                    kSyncLanesMask, slab_entry, kNextSlabPtrLaneId);
 
             // 2.1. Next slab is empty, ABORT.
             if (next_slab_ptr == kEmptySlabAddr) {
@@ -372,12 +372,12 @@ __device__ Pair<buf_index_t, bool> SlabHashBackendImpl<Key, Hash, Eq>::Erase(
     bool mask = false;
 
     // > Loop when we have active lanes.
-    while ((work_queue = __ballot_sync(kSyncLanesMask, lane_active))) {
+    while ((work_queue = OPEN3D_SLAB_BALLOT(kSyncLanesMask, lane_active))) {
         // 0. Restart from linked list head if last insertion is finished.
         slab_ptr = (prev_work_queue != work_queue) ? kHeadSlabAddr : slab_ptr;
         uint32_t src_lane = __ffs(work_queue) - 1;
         uint32_t src_bucket =
-                __shfl_sync(kSyncLanesMask, bucket_id, src_lane, kWarpSize);
+                OPEN3D_SLAB_SHFL(kSyncLanesMask, bucket_id, src_lane);
 
         WarpSyncKey(key, src_lane, src_key);
 
@@ -401,8 +401,8 @@ __device__ Pair<buf_index_t, bool> SlabHashBackendImpl<Key, Hash, Eq>::Erase(
                 buf_index = old_found_entry_value;
             }
         } else {  // no matching slot found:
-            uint32_t next_slab_ptr = __shfl_sync(kSyncLanesMask, slab_entry,
-                                                 kNextSlabPtrLaneId, kWarpSize);
+            uint32_t next_slab_ptr = OPEN3D_SLAB_SHFL(
+                    kSyncLanesMask, slab_entry, kNextSlabPtrLaneId);
             if (next_slab_ptr == kEmptySlabAddr) {
                 // not found:
                 if (lane_id == src_lane) {
@@ -425,7 +425,7 @@ __device__ void SlabHashBackendImpl<Key, Hash, Eq>::WarpSyncKey(
     auto src_key_ptr = reinterpret_cast<const int*>(&key);
     for (int i = 0; i < key_size_in_int_; ++i) {
         dst_key_ptr[i] =
-                __shfl_sync(kSyncLanesMask, src_key_ptr[i], lane_id, kWarpSize);
+                OPEN3D_SLAB_SHFL(kSyncLanesMask, src_key_ptr[i], lane_id);
     }
 }
 
@@ -442,14 +442,14 @@ __device__ int32_t SlabHashBackendImpl<Key, Hash, Eq>::WarpFindKey(
             eq_fn_(*static_cast<Key*>(buffer_accessor_.GetKeyPtr(slab_entry)),
                    key);
 
-    return __ffs(__ballot_sync(kNodePtrLanesMask, is_lane_found)) - 1;
+    return __ffs(OPEN3D_SLAB_BALLOT(kNodePtrLanesMask, is_lane_found)) - 1;
 }
 
 template <typename Key, typename Hash, typename Eq>
 __device__ int32_t
 SlabHashBackendImpl<Key, Hash, Eq>::WarpFindEmpty(uint32_t slab_entry) {
     bool is_lane_empty = (slab_entry == kEmptyNodeAddr);
-    return __ffs(__ballot_sync(kNodePtrLanesMask, is_lane_empty)) - 1;
+    return __ffs(OPEN3D_SLAB_BALLOT(kNodePtrLanesMask, is_lane_empty)) - 1;
 }
 
 template <typename Key, typename Hash, typename Eq>
@@ -666,8 +666,8 @@ __global__ void GetActiveIndicesKernel(SlabHashBackendImpl<Key, Hash, Eq> impl,
         output_buf_indices[index] = slab_entry;
     }
 
-    uint32_t slab_ptr = __shfl_sync(kSyncLanesMask, slab_entry,
-                                    kNextSlabPtrLaneId, kWarpSize);
+    uint32_t slab_ptr =
+            OPEN3D_SLAB_SHFL(kSyncLanesMask, slab_entry, kNextSlabPtrLaneId);
 
     // Count following nodes,
     while (slab_ptr != kEmptySlabAddr) {
@@ -678,8 +678,8 @@ __global__ void GetActiveIndicesKernel(SlabHashBackendImpl<Key, Hash, Eq> impl,
             uint32_t index = atomicAdd(output_count, 1);
             output_buf_indices[index] = slab_entry;
         }
-        slab_ptr = __shfl_sync(kSyncLanesMask, slab_entry, kNextSlabPtrLaneId,
-                               kWarpSize);
+        slab_ptr = OPEN3D_SLAB_SHFL(kSyncLanesMask, slab_entry,
+                                    kNextSlabPtrLaneId);
     }
 }
 
@@ -701,18 +701,18 @@ __global__ void CountElemsPerBucketKernel(
 
     // Count head node.
     uint32_t slab_entry = *impl.SlabEntryPtrFromHead(bucket_id, lane_id);
-    count += __popc(
-            __ballot_sync(kNodePtrLanesMask, slab_entry != kEmptyNodeAddr));
-    uint32_t slab_ptr = __shfl_sync(kSyncLanesMask, slab_entry,
-                                    kNextSlabPtrLaneId, kWarpSize);
+    count += __popc(OPEN3D_SLAB_BALLOT(kNodePtrLanesMask,
+                                       slab_entry != kEmptyNodeAddr));
+    uint32_t slab_ptr =
+            OPEN3D_SLAB_SHFL(kSyncLanesMask, slab_entry, kNextSlabPtrLaneId);
 
     // Count following nodes.
     while (slab_ptr != kEmptySlabAddr) {
         slab_entry = *impl.SlabEntryPtrFromNodes(slab_ptr, lane_id);
-        count += __popc(
-                __ballot_sync(kNodePtrLanesMask, slab_entry != kEmptyNodeAddr));
-        slab_ptr = __shfl_sync(kSyncLanesMask, slab_entry, kNextSlabPtrLaneId,
-                               kWarpSize);
+        count += __popc(OPEN3D_SLAB_BALLOT(kNodePtrLanesMask,
+                                           slab_entry != kEmptyNodeAddr));
+        slab_ptr = OPEN3D_SLAB_SHFL(kSyncLanesMask, slab_entry,
+                                    kNextSlabPtrLaneId);
     }
 
     // Write back the results.

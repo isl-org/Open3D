@@ -32,6 +32,15 @@ _gpu_l2_ml_modules = [
 ml_gpu_l2 = pytest.mark.parametrize('ml', _gpu_l2_ml_modules)
 
 
+def l2_distance_rtol(ml, dtype):
+    # The GPU kernel computes the squared distance with fused multiply-adds, so
+    # on ROCm the float32 results may differ from the reference by up to 2 ulp.
+    if (dtype == np.float32 and ml.device_is_gpu and
+            getattr(ml.module.version, 'hip', None)):
+        return 2 * np.finfo(np.float32).eps
+    return 1e-7
+
+
 @dtypes
 @ml_gpu_l2
 @pytest.mark.parametrize('num_points_queries', [(2, 5), (31, 33), (33, 31),
@@ -116,7 +125,10 @@ def test_knn_search(dtype, ml, num_points_queries, metric, ignore_query_point,
                 else:
                     gt_dist = np.linalg.norm(q - points[j], ord=p_norm)
 
-                np.testing.assert_allclose(dist, gt_dist, rtol=1e-7, atol=1e-8)
+                np.testing.assert_allclose(dist,
+                                           gt_dist,
+                                           rtol=l2_distance_rtol(ml, dtype),
+                                           atol=1e-8)
 
 
 @ml_gpu_l2
@@ -254,7 +266,10 @@ def test_knn_search_batches(ml, batch_size):
                 else:
                     gt_dist = np.linalg.norm(q - points[j], ord=p_norm)
 
-                np.testing.assert_allclose(dist, gt_dist, rtol=1e-7, atol=1e-8)
+                np.testing.assert_allclose(dist,
+                                           gt_dist,
+                                           rtol=l2_distance_rtol(ml, dtype),
+                                           atol=1e-8)
 
 
 # GPU KnnSearch only supports metric='L2' and ignore_query_point=False;

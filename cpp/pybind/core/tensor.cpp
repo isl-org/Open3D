@@ -282,6 +282,9 @@ Tensor maybeCopyTensor(const Tensor& data,
             case DLDeviceType::kDLCPU:
                 to_device = Device("CPU:0");
                 break;
+#ifdef USE_HIP
+            case DLDeviceType::kDLROCM:
+#endif
             case DLDeviceType::kDLCUDA:
                 to_device = Device(fmt::format(
                         "CUDA:{}", optional_dl_device.value().second));
@@ -650,7 +653,11 @@ The DLPack capsule shares the tensor's memory.)");
                 dl_device_type = DLDeviceType::kDLCPU;
                 break;
             case Device::DeviceType::CUDA:
+#ifdef USE_HIP
+                dl_device_type = DLDeviceType::kDLROCM;
+#else
                 dl_device_type = DLDeviceType::kDLCUDA;
+#endif
                 break;
             case Device::DeviceType::SYCL:
                 dl_device_type = DLDeviceType::kDLOneAPI;

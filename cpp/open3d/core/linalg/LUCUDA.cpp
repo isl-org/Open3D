@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: MIT
 // ----------------------------------------------------------------------------
 
+#include "open3d/core/Blob.h"
 #include "open3d/core/linalg/LUImpl.h"
 #include "open3d/core/linalg/LapackWrapper.h"
 #include "open3d/core/linalg/LinalgUtils.h"
@@ -26,20 +27,18 @@ void LUCUDA(void* A_data,
                 getrf_cuda_buffersize<scalar_t>(handle, rows, cols, rows, &len),
                 "getrf_buffersize failed in LUCUDA");
 
-        int* dinfo =
-                static_cast<int*>(MemoryManager::Malloc(sizeof(int), device));
-        void* workspace = MemoryManager::Malloc(len * sizeof(scalar_t), device);
+        Blob dinfo(sizeof(int), device);
+        Blob workspace(len * sizeof(scalar_t), device);
 
         cusolverStatus_t getrf_status = getrf_cuda<scalar_t>(
                 handle, rows, cols, static_cast<scalar_t*>(A_data), rows,
-                static_cast<scalar_t*>(workspace), static_cast<int*>(ipiv_data),
-                dinfo);
-
-        MemoryManager::Free(workspace, device);
-        MemoryManager::Free(dinfo, device);
+                static_cast<scalar_t*>(workspace.GetDataPtr()),
+                static_cast<int*>(ipiv_data),
+                static_cast<int*>(dinfo.GetDataPtr()));
 
         OPEN3D_CUSOLVER_CHECK_WITH_DINFO(getrf_status, "getrf failed in LUCUDA",
-                                         dinfo, device);
+                                         static_cast<int*>(dinfo.GetDataPtr()),
+                                         device);
     });
 }
 

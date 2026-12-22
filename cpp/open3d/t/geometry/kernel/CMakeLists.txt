@@ -24,12 +24,16 @@ target_sources(tgeometry_kernel PRIVATE
 if (BUILD_CUDA_MODULE)
     target_sources(tgeometry_kernel PRIVATE
         ImageCUDA.cu
-        NPPImage.cpp
         PointCloudCUDA.cu
         TriangleMeshCUDA.cu
         TransformCUDA.cu
         VoxelBlockGridCUDA.cu
     )
+    if (USE_HIP)
+        target_sources(tgeometry_kernel PRIVATE NPPImageHIP.cu)
+    else()
+        target_sources(tgeometry_kernel PRIVATE NPPImage.cpp)
+    endif()
 endif()
 
 if (BUILD_SYCL_MODULE)

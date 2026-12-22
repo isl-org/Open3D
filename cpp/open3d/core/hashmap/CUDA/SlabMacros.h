@@ -75,6 +75,21 @@ static constexpr uint32_t kNullAddr = 0xFFFFFFFF;
 
 static constexpr uint32_t kNotFoundFlag = 0xFFFFFFFF;
 
+// Ballot and shuffle within a group of kWarpSize lanes. A 64-wide AMD
+// wavefront runs as two independent groups: the ballot is narrowed to the
+// caller's half and the shuffle stays inside it.
+#if defined(USE_HIP)
+#define OPEN3D_SLAB_BALLOT(mask, pred)                         \
+    (static_cast<uint32_t>(__ballot(pred) >>                   \
+                           (__lane_id() & ~(kWarpSize - 1))) & \
+     (mask))
+#define OPEN3D_SLAB_SHFL(mask, var, src_lane) __shfl(var, src_lane, kWarpSize)
+#else
+#define OPEN3D_SLAB_BALLOT(mask, pred) __ballot_sync(mask, pred)
+#define OPEN3D_SLAB_SHFL(mask, var, src_lane) \
+    __shfl_sync(mask, var, src_lane, kWarpSize)
+#endif
+
 #define MEMCPY_AS_INTS(dst, src, num_bytes)              \
     auto dst_in_int = reinterpret_cast<int*>(dst);       \
     auto src_in_int = reinterpret_cast<const int*>(src); \

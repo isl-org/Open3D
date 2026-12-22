@@ -192,7 +192,11 @@ public:
                 dl_device_type = DLDeviceType::kDLCPU;
                 break;
             case Device::DeviceType::CUDA:
+#ifdef USE_HIP
+                dl_device_type = DLDeviceType::kDLROCM;
+#else
                 dl_device_type = DLDeviceType::kDLCUDA;
+#endif
                 break;
             case Device::DeviceType::SYCL:
                 dl_device_type = DLDeviceType::kDLOneAPI;
@@ -1939,6 +1943,9 @@ Tensor FromDLPackImpl(const DLMT* src, std::function<void(void*)> deleter) {
         case DLDeviceType::kDLCPU:
             src_device = Device("CPU", src->dl_tensor.device.device_id);
             break;
+#ifdef USE_HIP
+        case DLDeviceType::kDLROCM:
+#endif
         case DLDeviceType::kDLCUDA:
             src_device = Device("CUDA", src->dl_tensor.device.device_id);
             break;

@@ -93,7 +93,7 @@ public:
 
         while (allocated_result == kNotFoundFlag) {
             empty_lane = __ffs(~memory_block_bitmap_) - 1;
-            free_lane = __ballot_sync(kSyncLanesMask, empty_lane >= 0);
+            free_lane = OPEN3D_SLAB_BALLOT(kSyncLanesMask, empty_lane >= 0);
             if (free_lane == 0) {
                 // all bitmaps are full: need to be rehashed again.
                 updateMemBlockIndex((threadIdx.x + blockIdx.x * blockDim.x) >>
@@ -122,8 +122,8 @@ public:
                 }
             }
             // Asking for the allocated result.
-            allocated_result =
-                    __shfl_sync(kSyncLanesMask, allocated_result, src_lane);
+            allocated_result = OPEN3D_SLAB_SHFL(kSyncLanesMask,
+                                                allocated_result, src_lane);
         }
         return allocated_result;
     }

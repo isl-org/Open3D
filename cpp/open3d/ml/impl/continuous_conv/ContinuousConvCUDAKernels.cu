@@ -99,7 +99,7 @@ __global__ void FillColumnKernel(
                 TReal n_importance = neighbors_importance[n_idx];
                 normalizer += n_importance;
             }
-            unsigned int mask = __activemask();
+            auto mask = __activemask();
             for (int offset = blockDim.x / 2; offset > 0; offset /= 2)
                 normalizer += __shfl_down_sync(mask, normalizer, offset);
             normalizer = __shfl_sync(mask, normalizer, 0);

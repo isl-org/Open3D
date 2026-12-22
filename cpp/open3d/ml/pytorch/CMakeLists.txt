@@ -208,6 +208,10 @@ open3d_set_global_properties(open3d_torch_ops)
 # PyTorch 2.13+ requires C++20
 set_property(TARGET open3d_torch_ops PROPERTY CXX_STANDARD 20)
 set_property(TARGET open3d_torch_ops PROPERTY CXX_STANDARD_REQUIRED ON)
+if (USE_HIP)
+    set_property(TARGET open3d_torch_ops PROPERTY HIP_STANDARD 20)
+    set_property(TARGET open3d_torch_ops PROPERTY HIP_STANDARD_REQUIRED ON)
+endif()
 
 if (MSVC)
     # PyTorch's bundled fmt (v11+) requires /utf-8 for Unicode support on MSVC.
@@ -253,7 +257,13 @@ if (TARGET Open3D::3rdparty_onedpl)
     )
 endif()
 
-if (BUILD_CUDA_MODULE)
+if (BUILD_CUDA_MODULE AND USE_HIP)
+    target_link_libraries(open3d_torch_ops PRIVATE
+        ${TORCH_LIBRARIES}
+        roc::hipblas
+        hip::host
+    )
+elseif (BUILD_CUDA_MODULE)
     target_link_libraries(open3d_torch_ops PRIVATE
         Open3D::3rdparty_cutlass
         ${TORCH_LIBRARIES}

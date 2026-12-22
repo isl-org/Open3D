@@ -34,4 +34,7 @@ def test_cublas_matmul(ml):
     # now use the ml framework cublas
     C = mltest.run_op(ml, ml.device, True, ml.module.matmul, arr, arr)
 
-    np.testing.assert_allclose(B.cpu().numpy(), C)
+    # A ROCm build of PyTorch runs this GEMM with hipBLASLt while Open3D uses
+    # hipBLAS, so the results may differ in the last bit.
+    rtol = 1e-6 if getattr(ml.module.version, 'hip', None) else 1e-7
+    np.testing.assert_allclose(B.cpu().numpy(), C, rtol=rtol)

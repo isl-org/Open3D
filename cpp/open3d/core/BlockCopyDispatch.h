@@ -41,7 +41,7 @@ inline int64_t GetLargestAlignedObjectBlockSize(int64_t object_byte_size) {
 }  // namespace core
 }  // namespace open3d
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #include <cuda_runtime.h>
 
 // Reinterpret hash maps' void* value arrays as CUDA primitive type arrays to

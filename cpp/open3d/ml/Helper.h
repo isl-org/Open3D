@@ -25,6 +25,7 @@ namespace ml {
 
 #ifdef BUILD_CUDA_MODULE
 
+#ifndef USE_HIP
 #define OPEN3D_ML_CUDA_DRIVER_CHECK(err) \
     __OPEN3D_ML_CUDA_DRIVER_CHECK(err, __FILE__, __LINE__)
 
@@ -45,8 +46,21 @@ inline void __OPEN3D_ML_CUDA_DRIVER_CHECK(CUresult err,
     }
 }
 
+#endif
+
 inline cudaStream_t GetDefaultStream() { return (cudaStream_t)0; }
 
+#ifdef USE_HIP
+inline int GetDevice(hipStream_t stream) {
+    if (stream == GetDefaultStream()) {
+        // Default device.
+        return 0;
+    }
+    hipDevice_t device;
+    OPEN3D_CUDA_CHECK(hipStreamGetDevice(stream, &device));
+    return device;
+}
+#else
 inline int GetDevice(cudaStream_t stream) {
     if (stream == GetDefaultStream()) {
         // Default device.
@@ -73,6 +87,7 @@ inline int GetDevice(cudaStream_t stream) {
     // CUdevice is a typedef to int.
     return device;
 }
+#endif
 
 class CUDAScopedDeviceStream {
 public:

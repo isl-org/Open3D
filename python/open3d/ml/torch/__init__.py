@@ -56,7 +56,8 @@ if (_build_config["BUILD_CUDA_MODULE"] and
 # (don't fail, there's no other variant to fall back to) if the installed
 # PyTorch's CUDA runtime doesn't match what Open3D's ops were built against,
 # since loading may still succeed but behave incorrectly downstream.
-if (_build_config["BUILD_CUDA_MODULE"] and _torch.cuda.is_available() and
+if (_build_config["BUILD_CUDA_MODULE"] and _build_config["CUDA_VERSION"] and
+        _torch.cuda.is_available() and
         _torch.version.cuda != _build_config["CUDA_VERSION"]):
     print("Warning: Open3D was built with CUDA {} but PyTorch was built with "
           "CUDA {}. The PyTorch ops may fail to load or behave incorrectly. "

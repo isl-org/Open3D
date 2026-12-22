@@ -611,6 +611,59 @@ TEST_P(NNSParityTest, KnnSearchKBucketParityCPUDouble) {
     }
 }
 
+// Tiled-selection coverage: dim >= 8 or k > 32 leaves the small brute-force
+// path on CUDA, and the 140000-point cases need more than one column tile, so
+// partial results are merged across tiles. Compares the sorted distances with
+// the CPU result, and checks that each returned distance belongs to the index
+// returned with it.
+TEST_P(NNSParityTest, KnnSearchTiledParityCPU) {
+    struct Case {
+        int64_t num_points;
+        int64_t num_queries;
+        int64_t dim;
+        int k;
+    };
+    const std::vector<Case> cases = {{300, 300, 8, 33},   {300, 300, 8, 64},
+                                     {3000, 3000, 3, 40}, {2000, 2000, 33, 8},
+                                     {140000, 500, 8, 4}, {140000, 500, 8, 33}};
+    std::mt19937 gen(7);
+    std::uniform_real_distribution<float> dist(0.f, 1.f);
+    for (const Case& c : cases) {
+        std::vector<float> pts(c.num_points * c.dim);
+        for (auto& v : pts) v = dist(gen);
+        core::Tensor dataset(pts, {c.num_points, c.dim}, core::Float32, cpu);
+        core::Tensor query = dataset.Slice(0, 0, c.num_queries).Contiguous();
+
+        core::nns::NearestNeighborSearch nns_cpu(dataset, core::Int32);
+        nns_cpu.KnnIndex();
+        core::Tensor idx_cpu, d_cpu;
+        std::tie(idx_cpu, d_cpu) = nns_cpu.KnnSearch(query, c.k);
+
+        core::nns::NearestNeighborSearch nns_sycl(dataset.To(sycl),
+                                                  core::Int32);
+        nns_sycl.KnnIndex();
+        core::Tensor idx_sycl, d_sycl;
+        std::tie(idx_sycl, d_sycl) = nns_sycl.KnnSearch(query.To(sycl), c.k);
+        idx_sycl = idx_sycl.To(cpu);
+        d_sycl = d_sycl.To(cpu);
+
+        const std::string name = "points=" + std::to_string(c.num_points) +
+                                 " dim=" + std::to_string(c.dim) +
+                                 " k=" + std::to_string(c.k);
+        EXPECT_TRUE(d_sycl.AllClose(d_cpu, 1e-5, 1e-5))
+                << name << ": sorted distances differ from CPU";
+
+        core::Tensor neighbors =
+                dataset.IndexGet({idx_sycl.To(core::Int64).Reshape({-1})})
+                        .Reshape({c.num_queries, c.k, c.dim});
+        core::Tensor diff =
+                neighbors.Sub(query.Reshape({c.num_queries, 1, c.dim}));
+        core::Tensor pair_dist = diff.Mul(diff).Sum({2});
+        EXPECT_TRUE(d_sycl.AllClose(pair_dist, 1e-5, 1e-5))
+                << name << ": distances do not belong to the returned indices";
+    }
+}
+
 #ifdef BUILD_SYCL_MODULE
 // tile_bytes override: a smaller tile should produce the same result as the
 // default (correctness across tile boundaries).
