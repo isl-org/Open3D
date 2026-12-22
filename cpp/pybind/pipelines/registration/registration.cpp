@@ -34,20 +34,20 @@ public:
     using TransformationEstimationBase::TransformationEstimationBase;
     TransformationEstimationType GetTransformationEstimationType()
             const override {
-        PYBIND11_OVERLOAD_PURE(TransformationEstimationType,
+        PYBIND11_OVERRIDE_PURE(TransformationEstimationType,
                                TransformationEstimationBase, void);
     }
     double ComputeRMSE(const geometry::PointCloud &source,
                        const geometry::PointCloud &target,
                        const CorrespondenceSet &corres) const override {
-        PYBIND11_OVERLOAD_PURE(double, TransformationEstimationBase, source,
+        PYBIND11_OVERRIDE_PURE(double, TransformationEstimationBase, source,
                                target, corres);
     }
     Eigen::Matrix4d ComputeTransformation(
             const geometry::PointCloud &source,
             const geometry::PointCloud &target,
             const CorrespondenceSet &corres) const override {
-        PYBIND11_OVERLOAD_PURE(Eigen::Matrix4d, TransformationEstimationBase,
+        PYBIND11_OVERRIDE_PURE(Eigen::Matrix4d, TransformationEstimationBase,
                                source, target, corres);
     }
 };
@@ -60,7 +60,7 @@ public:
                const geometry::PointCloud &target,
                const CorrespondenceSet &corres,
                const Eigen::Matrix4d &transformation) const override {
-        PYBIND11_OVERLOAD_PURE(bool, CorrespondenceCheckerBase, source, target,
+        PYBIND11_OVERRIDE_PURE(bool, CorrespondenceCheckerBase, source, target,
                                corres, transformation);
     }
 };

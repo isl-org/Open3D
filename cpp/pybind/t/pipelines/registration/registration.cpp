@@ -26,13 +26,13 @@ class PyTransformationEstimation : public TransformationEstimationBase {
 public:
     using TransformationEstimationBase::TransformationEstimationBase;
     TransformationEstimationType GetTransformationEstimationType() const {
-        PYBIND11_OVERLOAD_PURE(TransformationEstimationType,
+        PYBIND11_OVERRIDE_PURE(TransformationEstimationType,
                                TransformationEstimationBase, void);
     }
     double ComputeRMSE(const t::geometry::PointCloud &source,
                        const t::geometry::PointCloud &target,
                        const core::Tensor &correspondences) const {
-        PYBIND11_OVERLOAD_PURE(double, TransformationEstimationBase, source,
+        PYBIND11_OVERRIDE_PURE(double, TransformationEstimationBase, source,
                                target, correspondences);
     }
     core::Tensor ComputeTransformation(const t::geometry::PointCloud &source,
@@ -40,7 +40,7 @@ public:
                                        const core::Tensor &correspondences,
                                        const core::Tensor &current_transform,
                                        const std::size_t iteration) const {
-        PYBIND11_OVERLOAD_PURE(core::Tensor, TransformationEstimationBase,
+        PYBIND11_OVERRIDE_PURE(core::Tensor, TransformationEstimationBase,
                                source, target, correspondences,
                                current_transform, iteration);
     }

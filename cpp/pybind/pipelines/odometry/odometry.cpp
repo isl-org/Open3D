@@ -35,7 +35,7 @@ public:
             const Eigen::Matrix3d &intrinsic,
             const Eigen::Matrix4d &extrinsic,
             const CorrespondenceSetPixelWise &corresps) const override {
-        PYBIND11_OVERLOAD_PURE(void, RGBDOdometryJacobianBase, row, J_r, r,
+        PYBIND11_OVERRIDE_PURE(void, RGBDOdometryJacobianBase, row, J_r, r,
                                source, target, source_xyz, target_dx, target_dy,
                                extrinsic, corresps, intrinsic);
     }

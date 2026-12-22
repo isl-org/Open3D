@@ -26,11 +26,11 @@ public:
     using PyOctreeNode<OctreeLeafNodeBase>::PyOctreeNode;
 
     bool operator==(const OctreeLeafNode& other) const override {
-        PYBIND11_OVERLOAD_PURE(bool, OctreeLeafNodeBase, other);
+        PYBIND11_OVERRIDE_PURE(bool, OctreeLeafNodeBase, other);
     };
 
     std::shared_ptr<OctreeLeafNode> Clone() const override {
-        PYBIND11_OVERLOAD_PURE(std::shared_ptr<OctreeLeafNode>,
+        PYBIND11_OVERRIDE_PURE(std::shared_ptr<OctreeLeafNode>,
                                OctreeLeafNodeBase, );
     };
 };

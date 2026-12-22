@@ -24,7 +24,7 @@ public:
             PoseGraph &pose_graph,
             const GlobalOptimizationConvergenceCriteria &criteria,
             const GlobalOptimizationOption &option) const override {
-        PYBIND11_OVERLOAD_PURE(void, GlobalOptimizationMethodBase, pose_graph,
+        PYBIND11_OVERRIDE_PURE(void, GlobalOptimizationMethodBase, pose_graph,
                                criteria, option);
     }
 };

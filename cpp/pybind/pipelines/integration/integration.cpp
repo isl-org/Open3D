@@ -21,19 +21,19 @@ template <class TSDFVolumeBase = TSDFVolume>
 class PyTSDFVolume : public TSDFVolumeBase {
 public:
     using TSDFVolumeBase::TSDFVolumeBase;
-    void Reset() override { PYBIND11_OVERLOAD_PURE(void, TSDFVolumeBase, ); }
+    void Reset() override { PYBIND11_OVERRIDE_PURE(void, TSDFVolumeBase, ); }
     void Integrate(const geometry::RGBDImage &image,
                    const camera::PinholeCameraIntrinsic &intrinsic,
                    const Eigen::Matrix4d &extrinsic) override {
-        PYBIND11_OVERLOAD_PURE(void, TSDFVolumeBase, image, intrinsic,
+        PYBIND11_OVERRIDE_PURE(void, TSDFVolumeBase, image, intrinsic,
                                extrinsic);
     }
     std::shared_ptr<geometry::PointCloud> ExtractPointCloud() override {
-        PYBIND11_OVERLOAD_PURE(std::shared_ptr<geometry::PointCloud>,
+        PYBIND11_OVERRIDE_PURE(std::shared_ptr<geometry::PointCloud>,
                                TSDFVolumeBase, );
     }
     std::shared_ptr<geometry::TriangleMesh> ExtractTriangleMesh() override {
-        PYBIND11_OVERLOAD_PURE(std::shared_ptr<geometry::TriangleMesh>,
+        PYBIND11_OVERRIDE_PURE(std::shared_ptr<geometry::TriangleMesh>,
                                TSDFVolumeBase, );
     }
 };
