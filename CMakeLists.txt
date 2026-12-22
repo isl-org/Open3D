@@ -530,6 +530,12 @@ if(BUILD_CUDA_MODULE AND USE_HIP)
         # with clang-cl (kernel32.lib, user32.lib, ...); use the C++ ones.
         set(CMAKE_HIP_STANDARD_LIBRARIES "${CMAKE_CXX_STANDARD_LIBRARIES}")
     endif()
+    if(MSVC)
+        # ROCm 10.2 clang-cl applies /O2 to the host compile only and builds
+        # the device code at -O0. Ask for device optimization explicitly.
+        string(APPEND CMAKE_HIP_FLAGS_RELEASE " /clang:-Xarch_device /clang:-O3")
+        string(APPEND CMAKE_HIP_FLAGS_RELWITHDEBINFO " /clang:-Xarch_device /clang:-O3")
+    endif()
     set(CMAKE_HIP_STANDARD 17)
     message(STATUS "Building with HIP for AMD architectures: ${CMAKE_HIP_ARCHITECTURES}")
 elseif(BUILD_CUDA_MODULE)
