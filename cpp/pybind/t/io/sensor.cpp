@@ -29,41 +29,41 @@ class PyRGBDVideoReader : public RGBDVideoReader {
 public:
     using RGBDVideoReader::RGBDVideoReader;
     bool IsOpened() const override {
-        PYBIND11_OVERLOAD_PURE(bool, RGBDVideoReader, );
+        PYBIND11_OVERRIDE_PURE(bool, RGBDVideoReader, );
     }
 
     bool IsEOF() const override {
-        PYBIND11_OVERLOAD_PURE(bool, RGBDVideoReader, );
+        PYBIND11_OVERRIDE_PURE(bool, RGBDVideoReader, );
     }
 
     bool Open(const std::string &filename) override {
-        PYBIND11_OVERLOAD_PURE(bool, RGBDVideoReader, Open, filename);
+        PYBIND11_OVERRIDE_PURE(bool, RGBDVideoReader, Open, filename);
     }
 
-    void Close() override { PYBIND11_OVERLOAD_PURE(void, RGBDVideoReader, ); }
+    void Close() override { PYBIND11_OVERRIDE_PURE(void, RGBDVideoReader, ); }
 
     RGBDVideoMetadata &GetMetadata() override {
-        PYBIND11_OVERLOAD_PURE(RGBDVideoMetadata &, RGBDVideoReader, );
+        PYBIND11_OVERRIDE_PURE(RGBDVideoMetadata &, RGBDVideoReader, );
     }
 
     const RGBDVideoMetadata &GetMetadata() const override {
-        PYBIND11_OVERLOAD_PURE(const RGBDVideoMetadata &, RGBDVideoReader, );
+        PYBIND11_OVERRIDE_PURE(const RGBDVideoMetadata &, RGBDVideoReader, );
     }
 
     bool SeekTimestamp(uint64_t timestamp) override {
-        PYBIND11_OVERLOAD_PURE(bool, RGBDVideoReader, SeekTimestamp, timestamp);
+        PYBIND11_OVERRIDE_PURE(bool, RGBDVideoReader, SeekTimestamp, timestamp);
     }
 
     uint64_t GetTimestamp() const override {
-        PYBIND11_OVERLOAD_PURE(uint64_t, RGBDVideoReader, );
+        PYBIND11_OVERRIDE_PURE(uint64_t, RGBDVideoReader, );
     }
 
     t::geometry::RGBDImage NextFrame() override {
-        PYBIND11_OVERLOAD_PURE(t::geometry::RGBDImage, RGBDVideoReader, );
+        PYBIND11_OVERRIDE_PURE(t::geometry::RGBDImage, RGBDVideoReader, );
     }
 
     std::string GetFilename() const override {
-        PYBIND11_OVERLOAD_PURE(std::string, RGBDVideoReader, );
+        PYBIND11_OVERRIDE_PURE(std::string, RGBDVideoReader, );
     }
 };
 

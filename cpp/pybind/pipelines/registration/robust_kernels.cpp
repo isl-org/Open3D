@@ -26,7 +26,7 @@ class PyRobustKernelT : public RobustKernelBase {
 public:
     using RobustKernelBase::RobustKernelBase;
     double Weight(double residual) const override {
-        PYBIND11_OVERLOAD_PURE(double, RobustKernelBase, residual);
+        PYBIND11_OVERRIDE_PURE(double, RobustKernelBase, residual);
     }
 };
 

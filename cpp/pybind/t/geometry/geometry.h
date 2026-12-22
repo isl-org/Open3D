@@ -22,15 +22,15 @@ public:
     using GeometryBase::GeometryBase;
 
     GeometryBase& Clear() override {
-        PYBIND11_OVERLOAD_PURE(GeometryBase&, GeometryBase, );
+        PYBIND11_OVERRIDE_PURE(GeometryBase&, GeometryBase, );
     }
 
     bool IsEmpty() const override {
-        PYBIND11_OVERLOAD_PURE(bool, GeometryBase, );
+        PYBIND11_OVERRIDE_PURE(bool, GeometryBase, );
     }
 
     core::Device GetDevice() const override {
-        PYBIND11_OVERLOAD_PURE(core::Device, GeometryBase, );
+        PYBIND11_OVERRIDE_PURE(core::Device, GeometryBase, );
     }
 };
 
