@@ -72,6 +72,7 @@ commands:
     ./docker_build.sh openblas-arm64-py312  # Python 3.12
     ./docker_build.sh openblas-arm64-py313  # Python 3.13
     ./docker_build.sh openblas-arm64-py314  # Python 3.14
+    ./docker_build.sh openblas-arm64-py315  # Python 3.15
 
 After running ``docker_build.sh``, you shall see a ``.whl`` file generated the
 current directly on the host. Then simply install the ``.whl`` file by:

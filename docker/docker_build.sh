@@ -28,11 +28,13 @@ OPTION:
     openblas-amd64-py312-dev    : OpenBLAS AMD64 3.12 wheel, developer mode
     openblas-amd64-py313-dev    : OpenBLAS AMD64 3.13 wheel, developer mode
     openblas-amd64-py314-dev    : OpenBLAS AMD64 3.14 wheel, developer mode
+    openblas-amd64-py315-dev    : OpenBLAS AMD64 3.15 wheel, developer mode
     openblas-amd64-py310        : OpenBLAS AMD64 3.10 wheel, release mode
     openblas-amd64-py311        : OpenBLAS AMD64 3.11 wheel, release mode
     openblas-amd64-py312        : OpenBLAS AMD64 3.12 wheel, release mode
     openblas-amd64-py313        : OpenBLAS AMD64 3.13 wheel, release mode
     openblas-amd64-py314        : OpenBLAS AMD64 3.14 wheel, release mode
+    openblas-amd64-py315        : OpenBLAS AMD64 3.15 wheel, release mode
 
     # OpenBLAS ARM64 (Dockerfile.openblas)
     openblas-arm64-py310-dev    : OpenBLAS ARM64 3.10 wheel, developer mode
@@ -40,11 +42,13 @@ OPTION:
     openblas-arm64-py312-dev    : OpenBLAS ARM64 3.12 wheel, developer mode
     openblas-arm64-py313-dev    : OpenBLAS ARM64 3.13 wheel, developer mode
     openblas-arm64-py314-dev    : OpenBLAS ARM64 3.14 wheel, developer mode
+    openblas-arm64-py315-dev    : OpenBLAS ARM64 3.15 wheel, developer mode
     openblas-arm64-py310        : OpenBLAS ARM64 3.10 wheel, release mode
     openblas-arm64-py311        : OpenBLAS ARM64 3.11 wheel, release mode
     openblas-arm64-py312        : OpenBLAS ARM64 3.12 wheel, release mode
     openblas-arm64-py313        : OpenBLAS ARM64 3.13 wheel, release mode
     openblas-arm64-py314        : OpenBLAS ARM64 3.14 wheel, release mode
+    openblas-arm64-py315        : OpenBLAS ARM64 3.15 wheel, release mode
 
     # Ubuntu CPU CI (Dockerfile.ci)
     cpu-static                  : Ubuntu CPU static
@@ -67,11 +71,13 @@ OPTION:
     cuda_wheel_py312_dev       : CUDA Python 3.12 wheel, developer mode
     cuda_wheel_py313_dev       : CUDA Python 3.13 wheel, developer mode
     cuda_wheel_py314_dev       : CUDA Python 3.14 wheel, developer mode
+    cuda_wheel_py315_dev       : CUDA Python 3.15 wheel, developer mode
     cuda_wheel_py310           : CUDA Python 3.10 wheel, release mode
     cuda_wheel_py311           : CUDA Python 3.11 wheel, release mode
     cuda_wheel_py312           : CUDA Python 3.12 wheel, release mode
     cuda_wheel_py313           : CUDA Python 3.13 wheel, release mode
     cuda_wheel_py314           : CUDA Python 3.14 wheel, release mode
+    cuda_wheel_py315           : CUDA Python 3.15 wheel, release mode
 "
 
 HOST_OPEN3D_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")"/.. >/dev/null 2>&1 && pwd)"
@@ -134,6 +140,9 @@ openblas_export_env() {
     elif [[ "py314" =~ ^($options)$ ]]; then
         export PYTHON_VERSION=3.14
         export DOCKER_TAG=${DOCKER_TAG}-py314
+    elif [[ "py315" =~ ^($options)$ ]]; then
+        export PYTHON_VERSION=3.15
+        export DOCKER_TAG=${DOCKER_TAG}-py315
     else
         echo "Invalid python version."
         print_usage_and_exit_docker_build
@@ -202,6 +211,8 @@ cuda_wheel_build() {
         PYTHON_VERSION=3.13
     elif [[ "py314" =~ ^($options)$ ]]; then
         PYTHON_VERSION=3.14
+    elif [[ "py315" =~ ^($options)$ ]]; then
+        PYTHON_VERSION=3.15
     else
         echo "Invalid python version."
         print_usage_and_exit_docker_build
@@ -463,7 +474,7 @@ sycl-shared_export_env() {
 
     # Matches e.g. "py3.10" as passed by the SYCL workflow (py${{
     # matrix.python_version }}, where python_version is dotted, e.g. "3.10").
-    if [[ "$options" =~ py3\.(7|8|9|10|11|12|13|14) ]]; then
+    if [[ "$options" =~ py3\.(7|8|9|10|11|12|13|14|15) ]]; then
         PYTHON_VERSION=${BASH_REMATCH[0]#py}
         export BUILD_PYTHON_MODULE=ON
     fi
@@ -481,7 +492,7 @@ sycl-shared_export_env() {
     
     export BUILD_CUDA_MODULE=OFF
     export BUILD_TENSORFLOW_OPS=${BUILD_TENSORFLOW_OPS:-ON}
-    export BUILD_PYTORCH_OPS=ON
+    export BUILD_PYTORCH_OPS=${BUILD_PYTORCH_OPS:-ON}
 
     if [[ "build-lib" =~ ^($options)$ ]]; then
         export PACKAGE=ON
@@ -548,6 +559,10 @@ function main() {
         openblas_export_env amd64 py314 dev
         openblas_build
         ;;
+    openblas-amd64-py315-dev)
+        openblas_export_env amd64 py315 dev
+        openblas_build
+        ;;
     openblas-amd64-py310)
         openblas_export_env amd64 py310
         openblas_build
@@ -566,6 +581,10 @@ function main() {
         ;;
     openblas-amd64-py314)
         openblas_export_env amd64 py314
+        openblas_build
+        ;;
+    openblas-amd64-py315)
+        openblas_export_env amd64 py315
         openblas_build
         ;;
 
@@ -590,6 +609,10 @@ function main() {
         openblas_export_env arm64 py314 dev
         openblas_build
         ;;
+    openblas-arm64-py315-dev)
+        openblas_export_env arm64 py315 dev
+        openblas_build
+        ;;
     openblas-arm64-py310)
         openblas_export_env arm64 py310
         openblas_build
@@ -608,6 +631,10 @@ function main() {
         ;;
     openblas-arm64-py314)
         openblas_export_env arm64 py314
+        openblas_build
+        ;;
+    openblas-arm64-py315)
+        openblas_export_env arm64 py315
         openblas_build
         ;;
 
@@ -661,6 +688,10 @@ function main() {
         shift
         cuda_wheel_build py314 dev "$@"
         ;;
+    cuda_wheel_py315_dev)
+        shift
+        cuda_wheel_build py315 dev "$@"
+        ;;
     cuda_wheel_py310)
         shift
         cuda_wheel_build py310 "$@"
@@ -680,6 +711,10 @@ function main() {
     cuda_wheel_py314)
         shift
         cuda_wheel_build py314 "$@"
+        ;;
+    cuda_wheel_py315)
+        shift
+        cuda_wheel_build py315 "$@"
         ;;
 
     # ML CIs

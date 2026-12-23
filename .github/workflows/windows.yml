@@ -401,7 +401,7 @@ jobs:
       fail-fast: false
       # https://github.community/t/how-to-conditionally-include-exclude-items-in-matrix-eg-based-on-branch/16853/6
       matrix:
-        python_version: ['3.10', '3.11', '3.12', '3.13', '3.14']
+        python_version: ['3.10', '3.11', '3.12', '3.13', '3.14', '3.15']
         device: [cpu, xpu, cuda]
         is_main:
           - ${{ github.ref == 'refs/heads/main' }}
@@ -414,11 +414,14 @@ jobs:
             python_version: '3.12'
           - is_main: false
             python_version: '3.13'
+          - is_main: false
+            python_version: '3.14'
 
     env:
       BUILD_CUDA_MODULE: ${{ matrix.device == 'cuda' && 'ON' || 'OFF' }}
       BUILD_SYCL_MODULE: ${{ matrix.device == 'xpu' && 'ON' || 'OFF' }}
-      BUILD_PYTORCH_OPS: ${{ matrix.device == 'cuda' && 'OFF' || 'ON' }}
+      # PyTorch 2.13 supports python 3.10-3.14.
+      BUILD_PYTORCH_OPS: ${{ ( matrix.device == 'cuda' || matrix.python_version >= '3.15' ) && 'OFF' || 'ON' }}
       # Bundles the Open3D-ML models and pipelines when ML ops are built.
       OPEN3D_ML_ROOT: ${{ github.workspace }}/open3d_ml
 
@@ -633,7 +636,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python_version: ['3.10', '3.11', '3.12', '3.13', '3.14']
+        python_version: ['3.10', '3.11', '3.12', '3.13', '3.14', '3.15']
         device: [cpu, xpu, cuda]
         is_main:
           - ${{ github.ref == 'refs/heads/main' }}
@@ -646,8 +649,11 @@ jobs:
             python_version: '3.12'
           - is_main: false
             python_version: '3.13'
+          - is_main: false
+            python_version: '3.14'
     env:
-      BUILD_PYTORCH_OPS: ${{ matrix.device == 'cuda' && 'OFF' || 'ON' }}
+      # PyTorch 2.13 supports python 3.10-3.14.
+      BUILD_PYTORCH_OPS: ${{ ( matrix.device == 'cuda' || matrix.python_version >= '3.15' ) && 'OFF' || 'ON' }}
     steps:
       - name: Checkout source code
         uses: actions/checkout@v4

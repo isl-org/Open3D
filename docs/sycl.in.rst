@@ -123,6 +123,7 @@ raycasting on Intel GPUs, you will also need the
       - `Python 3.12 <https://github.com/isl-org/Open3D/releases/download/main-devel/open3d_xpu-@OPEN3D_VERSION_FULL@-cp312-cp312-manylinux_2_35_x86_64.whl>`__
       - `Python 3.13 <https://github.com/isl-org/Open3D/releases/download/main-devel/open3d_xpu-@OPEN3D_VERSION_FULL@-cp313-cp313-manylinux_2_35_x86_64.whl>`__
       - `Python 3.14 <https://github.com/isl-org/Open3D/releases/download/main-devel/open3d_xpu-@OPEN3D_VERSION_FULL@-cp314-cp314-manylinux_2_35_x86_64.whl>`__
+      - `Python 3.15 <https://github.com/isl-org/Open3D/releases/download/main-devel/open3d_xpu-@OPEN3D_VERSION_FULL@-cp315-cp315-manylinux_2_35_x86_64.whl>`__
       - `C++ x86_64 <https://github.com/isl-org/Open3D/releases/download/main-devel/open3d-devel-linux-x86_64-sycl-@OPEN3D_VERSION_FULL@.tar.xz>`__
 
     * - Windows SYCL
@@ -131,6 +132,7 @@ raycasting on Intel GPUs, you will also need the
       - `Python 3.12 <https://github.com/isl-org/Open3D/releases/download/main-devel/open3d_xpu-@OPEN3D_VERSION_FULL@-cp312-cp312-win_amd64.whl>`__
       - `Python 3.13 <https://github.com/isl-org/Open3D/releases/download/main-devel/open3d_xpu-@OPEN3D_VERSION_FULL@-cp313-cp313-win_amd64.whl>`__
       - `Python 3.14 <https://github.com/isl-org/Open3D/releases/download/main-devel/open3d_xpu-@OPEN3D_VERSION_FULL@-cp314-cp314-win_amd64.whl>`__
+      - `Python 3.15 <https://github.com/isl-org/Open3D/releases/download/main-devel/open3d_xpu-@OPEN3D_VERSION_FULL@-cp315-cp315-win_amd64.whl>`__
       - `C++ x86_64 <https://github.com/isl-org/Open3D/releases/download/main-devel/open3d-devel-windows-amd64-sycl-@OPEN3D_VERSION_FULL@.zip>`__
 
 Usage

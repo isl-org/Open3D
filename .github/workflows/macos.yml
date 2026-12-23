@@ -179,7 +179,7 @@ jobs:
       # https://github.community/t/how-to-conditionally-include-exclude-items-in-matrix-eg-based-on-branch/16853/6
       matrix:
         os: [macos-15]
-        python_version: ['3.10', '3.11', '3.12', '3.13', '3.14']
+        python_version: ['3.10', '3.11', '3.12', '3.13', '3.14', '3.15']
         is_main:
           - ${{ github.ref == 'refs/heads/main' }}
         exclude:
@@ -191,12 +191,14 @@ jobs:
             python_version: '3.12'
           - is_main: false
             python_version: '3.13'
+          - is_main: false
+            python_version: '3.14'
 
     env:
       # TensorFlow v2.20 only supports macOS-14 (Apple Silicon) and python 3.9-3.13
       BUILD_TENSORFLOW_OPS: ${{ matrix.python_version >= '3.14' && 'OFF' || 'ON' }}
       # PyTorch 2.13 only supports macOS-14 (Apple Silicon) and python 3.10-3.14
-      BUILD_PYTORCH_OPS: 'ON'
+      BUILD_PYTORCH_OPS: ${{ matrix.python_version >= '3.15' && 'OFF' || 'ON' }}
       OPEN3D_ML_ROOT: ${{ github.workspace }}/Open3D-ML
     steps:
       - name: Checkout source code
@@ -293,7 +295,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-15]
-        python_version: ['3.10', '3.11', '3.12', '3.13', '3.14']
+        python_version: ['3.10', '3.11', '3.12', '3.13', '3.14', '3.15']
         is_main:
           - ${{ github.ref == 'refs/heads/main' }}
         exclude:
@@ -305,12 +307,14 @@ jobs:
             python_version: '3.12'
           - is_main: false
             python_version: '3.13'
+          - is_main: false
+            python_version: '3.14'
 
     env:
       # TensorFlow v2.20 only supports macOS-14 (Apple Silicon) and python 3.9-3.13
       BUILD_TENSORFLOW_OPS: ${{ matrix.python_version >= '3.14' && 'OFF' || 'ON' }}
       # PyTorch 2.13 only supports macOS-14 (Apple Silicon) and python 3.10-3.14
-      BUILD_PYTORCH_OPS: 'ON'
+      BUILD_PYTORCH_OPS: ${{ matrix.python_version >= '3.15' && 'OFF' || 'ON' }}
       OPEN3D_ML_ROOT: ${{ github.workspace }}/Open3D-ML
     steps:
       - name: Checkout source code
