@@ -118,21 +118,25 @@ def get_graph_objects(geometry_list,
     return graph_objects
 
 
-def get_max_bound(geometry_list):
-    max_bound = [0, 0, 0]
+def _scene_center_and_extent(geometry_list):
+    """Use the joint bounds, independent of how the scene is partitioned."""
+    bounds = [(g.get_min_bound(), g.get_max_bound())
+              for g in geometry_list
+              if not g.is_empty()]
+    if not bounds:
+        return np.zeros(3), np.zeros(3)
+    lower, upper = zip(*bounds)
+    lo = np.min(lower, axis=0)
+    hi = np.max(upper, axis=0)
+    return (lo + hi) / 2, hi - lo
 
-    for geometry in geometry_list:
-        bound = np.subtract(geometry.get_max_bound(), geometry.get_min_bound())
-        max_bound = np.fmax(bound, max_bound)
-    return max_bound
+
+def get_max_bound(geometry_list):
+    return _scene_center_and_extent(geometry_list)[1]
 
 
 def get_geometry_center(geometry_list):
-    center = [0, 0, 0]
-    for geometry in geometry_list:
-        center += geometry.get_center()
-    np.divide(center, len(geometry_list))
-    return center
+    return _scene_center_and_extent(geometry_list)[0]
 
 
 def get_plotly_fig(geometry_list,
@@ -165,8 +169,10 @@ def get_plotly_fig(geometry_list,
             camera's front vector (e.g., [x, y, z]). If None, a default
             orientation is used. Defaults to None.
         lookat (list of float, optional): A list of 3 floats representing the
-            point the camera is looking at (e.g., [x, y, z]). If None, the
-            camera looks at the center of the combined geometries.
+            point the camera is looking at (e.g., [x, y, z]). Coordinates
+            are normalized against the combined bounding box. Axes with
+            zero extent stay centered. If None, the camera looks at the
+            center of the combined geometries.
             Defaults to None.
         up (list of float, optional): A list of 3 floats representing the
             camera's up vector (e.g., [x, y, z]). Defaults to Plotly's default
@@ -179,8 +185,6 @@ def get_plotly_fig(geometry_list,
     """
     graph_objects = get_graph_objects(geometry_list, mesh_show_wireframe,
                                       point_sample_factor)
-    geometry_center = get_geometry_center(geometry_list)
-    max_bound = get_max_bound(geometry_list)
     # adjust camera to plotly-style
     if up is not None:
         plotly_up = dict(x=up[0], y=up[1], z=up[2])
@@ -188,9 +192,12 @@ def get_plotly_fig(geometry_list,
         plotly_up = dict(x=0, y=0, z=1)
 
     if lookat is not None:
-        lookat = [
-            (i - j) / k for i, j, k in zip(lookat, geometry_center, max_bound)
-        ]
+        center, extent = _scene_center_and_extent(geometry_list)
+        # A flat axis has no extent to normalize by. Keep it centered.
+        lookat = np.divide(np.asarray(lookat) - center,
+                           extent,
+                           out=np.zeros(3),
+                           where=extent != 0)
         plotly_center = dict(x=lookat[0], y=lookat[1], z=lookat[2])
     else:
         plotly_center = dict(x=0, y=0, z=0)
