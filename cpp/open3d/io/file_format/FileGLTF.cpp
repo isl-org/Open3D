@@ -565,11 +565,16 @@ bool WriteTriangleMeshToGLTF(const std::string& filename,
     gltf_mesh.primitives.push_back(gltf_primitive);
     model.meshes.push_back(gltf_mesh);
 
+    // An odd number of triangles with uint16 indices leaves the float
+    // attributes misaligned. Pad outside the index buffer view.
+    while (index_buffer.size() % 4 != 0) {
+        index_buffer.push_back(0);
+    }
     model.bufferViews[0].byteOffset = 0;
     model.bufferViews[1].byteOffset = index_buffer.size();
 
+    // TinyGLTF only writes the GLB BIN chunk when the buffer URI is empty.
     tinygltf::Buffer buffer;
-    buffer.uri = filename.substr(0, filename.find_last_of(".")) + ".bin";
     buffer.data.resize(index_buffer.size() + mesh_attribute_buffer.size());
     memcpy(buffer.data.data(), index_buffer.data(), index_buffer.size());
     memcpy(buffer.data.data() + index_buffer.size(),
