@@ -21,6 +21,16 @@ def _get_test_address():
         return f'tcp://127.0.0.1:{test_socket.getsockname()[1]}'
 
 
+@pytest.mark.parametrize("descriptor", [(), [None] * 5])
+def test_external_visualizer_invalid_descriptor(descriptor):
+    ev = o3d.visualization.ExternalVisualizer()
+    connection = o3d.io.rpc.BufferConnection()
+    pcd = o3d.geometry.PointCloud(o3d.utility.Vector3dVector([[1., 2., 3.]]))
+    with pytest.raises(ValueError, match="index 1"):
+        ev.set([pcd, descriptor], connection=connection)
+    assert not connection.get_buffer()
+
+
 def test_external_visualizer():
     o3d.utility.set_verbosity_level(o3d.utility.VerbosityLevel.Debug)
     address = _get_test_address()

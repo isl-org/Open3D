@@ -54,14 +54,13 @@ class ExternalVisualizer:
             Each entry in the list can be a tuple specifying all or some of the
             location parameters::
 
-                ev.set(objs=[(point_cloud,'group/mypoints', 1, 'layer1'),
-                             (mesh, 'group/mymesh'),
-                             camera
-                            ]
+                ev.set(obj=[(point_cloud, 'group/mypoints', 1, 'layer1'),
+                            (mesh, 'group/mymesh'), camera])
 
         Args:
-            obj: A geometry or camera object or a list of objects. See the
-            example seection for usage instructions.
+            obj: A geometry or camera object, or a batch of objects. A tuple
+                or list within the batch supplies the object followed by
+                optional path, time, and layer arguments.
 
             path: A path describing a location in the scene tree.
 
@@ -71,12 +70,25 @@ class ExternalVisualizer:
 
             connection: A connection object to use for sending data. This
                 parameter can be used to override the default object.
+
+        Raises:
+            ValueError: If a tuple or list entry in the batch has fewer than
+                one or more than four elements.
         """
+        is_batch = isinstance(obj, (tuple, list))
+        if is_batch:
+            # Validate the batch before sending any objects from it.
+            for index, item in enumerate(obj):
+                if isinstance(item, (tuple, list)) and not 1 <= len(item) <= 4:
+                    raise ValueError(
+                        f"Expected 1 to 4 arguments at index {index}, "
+                        f"got {len(item)}.")
+
         if connection is None:
             connection = o3d.io.rpc.Connection(address=self.address,
                                                timeout=self.timeout)
         result = []
-        if isinstance(obj, (tuple, list)):
+        if is_batch:
             # item can be just an object or a tuple with path, time, layer, e.g.,
             #   set(obj=[point_cloud, mesh, camera])
             #   set(obj=[(point_cloud,'group/mypoints', 1, 'layer1'),
@@ -85,8 +97,7 @@ class ExternalVisualizer:
             #             ]
             for item in obj:
                 if isinstance(item, (tuple, list)):
-                    if len(item) in range(1, 5):
-                        result.append(self.set(*item, connection=connection))
+                    result.append(self.set(*item, connection=connection))
                 else:
                     result.append(self.set(item, connection=connection))
         elif isinstance(obj, o3d.geometry.PointCloud):
