@@ -5,6 +5,8 @@
 # SPDX-License-Identifier: MIT
 # ----------------------------------------------------------------------------
 
+import json
+
 import open3d as o3d
 import numpy as np
 
@@ -27,3 +29,21 @@ def test_in_memory_xyz():
     pc3 = o3d.io.read_point_cloud_from_bytes(pcb2, "mem::xyz")
     assert len(pc3.points) == 3
     np.testing.assert_allclose(np.asarray(pc3.points), pc2_points)
+
+
+def test_gltf_vertex_alignment(tmp_path):
+    mesh = o3d.geometry.TriangleMesh(
+        o3d.utility.Vector3dVector([[0, 0, 0], [1, 0, 0], [0, 1, 0]]),
+        o3d.utility.Vector3iVector([[0, 1, 2]]))
+    path = tmp_path / "triangle.gltf"
+    assert o3d.io.write_triangle_mesh(path, mesh)
+
+    gltf = json.loads(path.read_text())
+    primitive = gltf["meshes"][0]["primitives"][0]
+    indices = gltf["accessors"][primitive["indices"]]
+    positions = gltf["accessors"][primitive["attributes"]["POSITION"]]
+    # Padding after the three uint16 indices must be outside their buffer view.
+    assert gltf["bufferViews"][indices["bufferView"]]["byteLength"] == 6
+    view = gltf["bufferViews"][positions["bufferView"]]
+    offset = view.get("byteOffset", 0) + positions.get("byteOffset", 0)
+    assert offset % 4 == 0
