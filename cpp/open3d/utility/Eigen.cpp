@@ -206,7 +206,7 @@ std::tuple<MatType, VecType, double> ComputeJTJandJTr(
         int iteration_num,
         bool verbose /*=true*/) {
     JTJandJTrReduceBody<MatType, VecType, false> reducer(f);
-    tbb::parallel_reduce(
+    tbb::parallel_deterministic_reduce(
             tbb::blocked_range<int>(0, iteration_num,
                                     utility::DefaultGrainSizeTBB()),
             reducer);
@@ -271,7 +271,7 @@ std::tuple<MatType, VecType, double> ComputeJTJandJTr(
         int iteration_num,
         bool verbose /*=true*/) {
     JTJandJTrReduceBody<MatType, VecType, true> reducer(f);
-    tbb::parallel_reduce(
+    tbb::parallel_deterministic_reduce(
             tbb::blocked_range<int>(0, iteration_num,
                                     utility::DefaultGrainSizeTBB()),
             reducer);

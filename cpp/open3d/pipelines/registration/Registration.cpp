@@ -84,7 +84,7 @@ static RegistrationResult GetRegistrationResultAndCorrespondences(
 
     RegistrationReduction reducer(target_kdtree, source,
                                   max_correspondence_distance);
-    tbb::parallel_reduce(
+    tbb::parallel_deterministic_reduce(
             tbb::blocked_range<std::size_t>(0, source.points_.size(),
                                             utility::DefaultGrainSizeTBB()),
             reducer);
@@ -473,10 +473,11 @@ Eigen::Matrix6d GetInformationMatrixFromPointClouds(
             transformation);
 
     InformationMatrixReducer reducer(result.correspondence_set_, target);
-    tbb::parallel_reduce(tbb::blocked_range<std::size_t>(
-                                 0, result.correspondence_set_.size(),
-                                 utility::DefaultGrainSizeTBB()),
-                         reducer);
+    tbb::parallel_deterministic_reduce(
+            tbb::blocked_range<std::size_t>(0,
+                                            result.correspondence_set_.size(),
+                                            utility::DefaultGrainSizeTBB()),
+            reducer);
     return std::move(reducer.GTG);
 }
 
