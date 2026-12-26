@@ -17,18 +17,11 @@ operations must run on the process main thread.
 """
 import threading
 from collections import deque
+from concurrent.futures import Future
 import open3d as o3d
 
 
 class _AsyncEventLoop:
-
-    class _Task:
-        _g_next_id = 0
-
-        def __init__(self, func, *args, **kwargs):
-            self.task_id = self._g_next_id
-            self.func = func, args, kwargs
-            _AsyncEventLoop._Task._g_next_id += 1
 
     def __init__(self):
         # TODO (yixing): find a better solution. Currently py::print acquires
@@ -37,9 +30,7 @@ class _AsyncEventLoop:
         # terminal while python print will still remain in the cell.
         o3d.utility.reset_print_function()
         self._lock = threading.Lock()
-        self._cv = threading.Condition(self._lock)
         self._run_queue = deque()
-        self._return_vals = {}
         self._started = False
         self._start()
 
@@ -51,21 +42,18 @@ class _AsyncEventLoop:
             self._started = True
 
     def run_sync(self, func, *args, **kwargs):
-        """Enqueue task, wait for completion and return result. Can run in any
-        thread.
+        """Run a callback on the GUI thread and wait for its result.
+
+        Exceptions raised by the callback are propagated to the caller without
+        stopping the GUI loop.
         """
         if not self._started:
             raise RuntimeError("GUI thread has exited.")
 
+        future = Future()
         with self._lock:
-            task = _AsyncEventLoop._Task(func, *args, **kwargs)
-            self._run_queue.append(task)
-
-        while True:
-            with self._cv:
-                self._cv.wait_for(lambda: task.task_id in self._return_vals)
-            with self._lock:
-                return self._return_vals.pop(task.task_id)
+            self._run_queue.append((func, args, kwargs, future))
+        return future.result()
 
     def _thread_main(self):
         """Main GUI thread event loop"""
@@ -76,12 +64,13 @@ class _AsyncEventLoop:
         while not done:
             while len(self._run_queue) > 0:
                 with self._lock:
-                    task = self._run_queue.popleft()
-                func, args, kwargs = task.func
-                retval = func(*args, **kwargs)
-                with self._cv:
-                    self._return_vals[task.task_id] = retval
-                    self._cv.notify_all()
+                    func, args, kwargs, future = self._run_queue.popleft()
+                try:
+                    result = func(*args, **kwargs)
+                except Exception as exc:
+                    future.set_exception(exc)
+                else:
+                    future.set_result(result)
 
             done = not app.run_one_tick()
 
