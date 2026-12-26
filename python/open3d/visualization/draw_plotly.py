@@ -309,7 +309,7 @@ def draw_plotly_server(geometry_list,
     """
     fig = get_plotly_fig(geometry_list, width, height, mesh_show_wireframe,
                          point_sample_factor, front, lookat, up, zoom)
-    app = Dash(window_name)
+    app = Dash(window_name, title=window_name)
     app.layout = html.Div([
         html.H3(window_name),
         html.Div(
@@ -323,5 +323,5 @@ def draw_plotly_server(geometry_list,
             },
         ),
     ])
-    app.run_server(debug=False, port=port)
+    app.run(debug=False, port=port)
     return (app, fig)
