@@ -306,7 +306,7 @@ camera. Given depth value d at (u, v) image coordinate, the corresponding 3d poi
     - y = (v - cy) * z / fy)",
                     "image"_a, "intrinsic"_a,
                     "extrinsic"_a = Eigen::Matrix4d::Identity(),
-                    "project_valid_depth_only"_a = true)
+                    "project_valid_depth_only"_a = true, "stride"_a = 1)
             .def_readwrite("points", &PointCloud::points_,
                            "``float64`` array of shape ``(num_points, 3)``, "
                            "use ``numpy.asarray()`` to access data: Points "
@@ -506,7 +506,12 @@ camera. Given depth value d at (u, v) image coordinate, the corresponding 3d poi
             m, "PointCloud", "create_from_rgbd_image",
             {{"image", "The input image."},
              {"intrinsic", "Intrinsic parameters of the camera."},
-             {"extrnsic", "Extrinsic parameters of the camera."}});
+             {"extrinsic", "Extrinsic parameters of the camera."},
+             {"project_valid_depth_only",
+              "Skip invalid depths instead of returning NaN points."},
+             {"stride",
+              "Positive step along both image axes, starting at pixel (0, "
+              "0)."}});
 }
 
 }  // namespace geometry

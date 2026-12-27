@@ -1519,6 +1519,35 @@ TEST(PointCloud, CreateFromFloatDepthImageTruncatesDepth) {
     EXPECT_EQ(pointcloud->points_[0], Eigen::Vector3d(0.0, 0.0, 1.0));
 }
 
+TEST(PointCloud, CreateFromRGBDImageWithStride) {
+    geometry::RGBDImage image;
+    image.depth_.Prepare(3, 3, 1, 4);
+    image.color_.Prepare(3, 3, 1, 4);
+    for (int i = 0; i < 9; ++i) {
+        image.depth_.PointerAs<float>()[i] = 1.0f;
+        image.color_.PointerAs<float>()[i] = i / 8.0f;
+    }
+    image.depth_.PointerAs<float>()[2] = 0.0f;
+    camera::PinholeCameraIntrinsic intrinsic(3, 3, 1.0, 1.0, 0.0, 0.0);
+    const Eigen::Matrix4d pose = Eigen::Matrix4d::Identity();
+
+    auto valid = geometry::PointCloud::CreateFromRGBDImage(image, intrinsic,
+                                                           pose, true, 2);
+    ASSERT_EQ(valid->points_.size(), 3);
+    ASSERT_EQ(valid->colors_.size(), 3);
+    EXPECT_EQ(valid->points_[1], Eigen::Vector3d(0, 2, 1));
+    EXPECT_EQ(valid->colors_[1], Eigen::Vector3d::Constant(0.75));
+
+    auto all = geometry::PointCloud::CreateFromRGBDImage(image, intrinsic, pose,
+                                                         false, 2);
+    ASSERT_EQ(all->points_.size(), 4);
+    EXPECT_TRUE(all->points_[1].array().isNaN().all());
+    EXPECT_EQ(all->points_[3], Eigen::Vector3d(2, 2, 1));
+    EXPECT_THROW(geometry::PointCloud::CreateFromRGBDImage(image, intrinsic,
+                                                           pose, true, 0),
+                 std::runtime_error);
+}
+
 TEST(PointCloud, CreateFromRGBDImage) {
     data::SampleRedwoodRGBDImages redwood_data;
     const std::string trajectory_path = redwood_data.GetTrajectoryLogPath();
