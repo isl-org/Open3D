@@ -528,17 +528,18 @@ public:
     /// \param image The input image.
     /// \param intrinsic Intrinsic parameters of the camera.
     /// \param extrinsic Extrinsic parameters of the camera.
+    /// \param project_valid_depth_only Skip invalid depths if true, otherwise
+    /// keep a NaN point for each invalid sampled pixel.
+    /// \param stride Positive sampling step in both image axes, starting at
+    /// pixel (0, 0). A stride of 1 samples every pixel.
     ///
     /// \return An empty pointcloud if the conversion fails.
-    /// If \param project_valid_depth_only is true, return point cloud, which
-    /// doesn't
-    /// have nan point. If the value is false, return point cloud, which has
-    /// a point for each pixel, whereas invalid depth results in NaN points.
     static std::shared_ptr<PointCloud> CreateFromRGBDImage(
             const RGBDImage& image,
             const camera::PinholeCameraIntrinsic& intrinsic,
             const Eigen::Matrix4d& extrinsic = Eigen::Matrix4d::Identity(),
-            bool project_valid_depth_only = true);
+            bool project_valid_depth_only = true,
+            int stride = 1);
 
     /// \brief Factory Function to create a PointCloud from a VoxelGrid.
     ///

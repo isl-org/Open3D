@@ -77,7 +77,8 @@ std::shared_ptr<PointCloud> CreatePointCloudFromRGBDImageT(
         const RGBDImage &image,
         const camera::PinholeCameraIntrinsic &intrinsic,
         const Eigen::Matrix4d &extrinsic,
-        bool project_valid_depth_only) {
+        bool project_valid_depth_only,
+        int stride) {
     auto pointcloud = std::make_shared<PointCloud>();
     Eigen::Matrix4d camera_pose = extrinsic.inverse();
     auto focal_length = intrinsic.GetFocalLength();
@@ -85,20 +86,23 @@ std::shared_ptr<PointCloud> CreatePointCloudFromRGBDImageT(
     double scale = (sizeof(TC) == 1) ? 255.0 : 1.0;
     int num_valid_pixels;
     if (!project_valid_depth_only) {
-        num_valid_pixels = image.depth_.height_ * image.depth_.width_;
+        // Include the last sampled row and column for odd image sizes.
+        const auto samples = [stride](int size) {
+            return size / stride + (size % stride != 0);
+        };
+        num_valid_pixels =
+                samples(image.depth_.height_) * samples(image.depth_.width_);
     } else {
-        num_valid_pixels = CountValidDepthPixels(image.depth_, 1);
+        num_valid_pixels = CountValidDepthPixels(image.depth_, stride);
     }
     pointcloud->points_.resize(num_valid_pixels);
     pointcloud->colors_.resize(num_valid_pixels);
     int cnt = 0;
-    for (int i = 0; i < image.depth_.height_; i++) {
-        float *p = (float *)(image.depth_.data_.data() +
-                             i * image.depth_.BytesPerLine());
-        TC *pc = (TC *)(image.color_.data_.data() +
-                        i * image.color_.BytesPerLine());
-        for (int j = 0; j < image.depth_.width_; j++, p++, pc += NC) {
+    for (int i = 0; i < image.depth_.height_; i += stride) {
+        for (int j = 0; j < image.depth_.width_; j += stride) {
+            const float *p = image.depth_.PointerAt<float>(j, i);
             if (*p > 0) {
+                const TC *pc = image.color_.PointerAt<TC>(j, i, 0);
                 double z = (double)(*p);
                 double x = (j - principal_point.first) * z / focal_length.first;
                 double y =
@@ -158,21 +162,28 @@ std::shared_ptr<PointCloud> PointCloud::CreateFromRGBDImage(
         const RGBDImage &image,
         const camera::PinholeCameraIntrinsic &intrinsic,
         const Eigen::Matrix4d &extrinsic /* = Eigen::Matrix4d::Identity()*/,
-        bool project_valid_depth_only) {
+        bool project_valid_depth_only,
+        int stride) {
+    if (stride <= 0) {
+        utility::LogError("Stride must be positive.");
+    }
     if (image.depth_.num_of_channels_ == 1 &&
         image.depth_.bytes_per_channel_ == 4) {
         if (image.color_.bytes_per_channel_ == 1 &&
             image.color_.num_of_channels_ == 3) {
             return CreatePointCloudFromRGBDImageT<uint8_t, 3>(
-                    image, intrinsic, extrinsic, project_valid_depth_only);
+                    image, intrinsic, extrinsic, project_valid_depth_only,
+                    stride);
         } else if (image.color_.bytes_per_channel_ == 1 &&
                    image.color_.num_of_channels_ == 4) {
             return CreatePointCloudFromRGBDImageT<uint8_t, 4>(
-                    image, intrinsic, extrinsic, project_valid_depth_only);
+                    image, intrinsic, extrinsic, project_valid_depth_only,
+                    stride);
         } else if (image.color_.bytes_per_channel_ == 4 &&
                    image.color_.num_of_channels_ == 1) {
             return CreatePointCloudFromRGBDImageT<float, 1>(
-                    image, intrinsic, extrinsic, project_valid_depth_only);
+                    image, intrinsic, extrinsic, project_valid_depth_only,
+                    stride);
         }
     }
     utility::LogError("Unsupported image format.");
