@@ -13,8 +13,9 @@ import pytest
 def test_create_from_rgbd_image_stride():
     color = np.arange(45, dtype=np.uint8).reshape(3, 5, 3)
     depth = np.ones((3, 5), dtype=np.float32)
-    image = o3d.geometry.RGBDImage(o3d.geometry.Image(color),
-                                   o3d.geometry.Image(depth))
+    image = o3d.geometry.RGBDImage()
+    image.color = o3d.geometry.Image(color)
+    image.depth = o3d.geometry.Image(depth)
     intrinsic = o3d.camera.PinholeCameraIntrinsic(5, 3, 1, 1, 0, 0)
     create = o3d.geometry.PointCloud.create_from_rgbd_image
     dense = create(image, intrinsic, np.eye(4), False)
