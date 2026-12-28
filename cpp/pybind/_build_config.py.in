@@ -9,6 +9,7 @@ _build_config = {
     "BUILD_GUI" : $<IF:$<BOOL:@BUILD_GUI@>,True,False>,
     "BUILD_JUPYTER_EXTENSION" : $<IF:$<BOOL:@BUILD_JUPYTER_EXTENSION@>,True,False>,
     "BUNDLE_OPEN3D_ML" : $<IF:$<BOOL:@BUNDLE_OPEN3D_ML@>,True,False>,
+    "WITH_UV_ATLAS" : $<IF:$<BOOL:@WITH_UV_ATLAS@>,True,False>,
     "GLIBCXX_USE_CXX11_ABI" : $<IF:$<BOOL:@GLIBCXX_USE_CXX11_ABI@>,True,False>,
     "CMAKE_BUILD_TYPE" : "$<CONFIG>",
     "CUDA_VERSION" : "@CUDA_VERSION@",

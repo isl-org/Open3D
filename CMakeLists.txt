@@ -191,6 +191,7 @@ if(LINUX_AARCH64 OR APPLE_AARCH64)
      option(BUILD_VTK_FROM_SOURCE      "Build VTK from source"                OFF)
  endif()
 option(BUILD_FILAMENT_FROM_SOURCE "Build filament from source"               OFF)
+option(WITH_UV_ATLAS         "Include the TriangleMesh::ComputeUVAtlas function (requires uvatlas and DirectX)." ON )
 
 option(PREFER_OSX_HOMEBREW        "Prefer Homebrew libs over frameworks"     ON )
 option(WITH_MINIZIP               "Enable MiniZIP"                           OFF)
