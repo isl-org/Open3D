@@ -1746,15 +1746,17 @@ else()
 endif()
 
 # UVAtlas
-include(${Open3D_3RDPARTY_DIR}/uvatlas/uvatlas.cmake)
-open3d_import_3rdparty_library(3rdparty_uvatlas
-    HIDDEN
-    INCLUDE_DIRS ${UVATLAS_INCLUDE_DIRS}
-    LIB_DIR      ${UVATLAS_LIB_DIR}
-    LIBRARIES    ${UVATLAS_LIBRARIES}
-    DEPENDS      ext_uvatlas
-)
-list(APPEND Open3D_3RDPARTY_PRIVATE_TARGETS_FROM_CUSTOM Open3D::3rdparty_uvatlas)
+if(WITH_UV_ATLAS)
+    include(${Open3D_3RDPARTY_DIR}/uvatlas/uvatlas.cmake)
+    open3d_import_3rdparty_library(3rdparty_uvatlas
+        HIDDEN
+        INCLUDE_DIRS ${UVATLAS_INCLUDE_DIRS}
+        LIB_DIR      ${UVATLAS_LIB_DIR}
+        LIBRARIES    ${UVATLAS_LIBRARIES}
+        DEPENDS      ext_uvatlas
+    )
+    list(APPEND Open3D_3RDPARTY_PRIVATE_TARGETS_FROM_CUSTOM Open3D::3rdparty_uvatlas)
+endif()
 
 
 # SYCL link options are specified here. Compile options are only applied to SYCL source files and are specified in cmake/Open3DSYCLTargetSources.cmake

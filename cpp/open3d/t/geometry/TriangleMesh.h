@@ -890,6 +890,7 @@ public:
     /// \return New mesh after filling holes.
     TriangleMesh FillHoles(double hole_size = 1e6) const;
 
+#ifdef WITH_UV_ATLAS
     /// Creates an UV atlas and adds it as triangle attr 'texture_uvs' to the
     /// mesh.
     ///
@@ -925,6 +926,7 @@ public:
                                                float max_stretch = 1.f / 6,
                                                int parallel_partitions = 1,
                                                int nthreads = 0);
+#endif
 
     /// Bake vertex attributes into textures.
     ///

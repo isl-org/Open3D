@@ -673,6 +673,8 @@ def test_hole_filling():
     assert filled.to_legacy().is_watertight()
 
 
+@pytest.mark.skipif(not o3d._build_config["WITH_UV_ATLAS"],
+                    reason="Open3D was built without UVAtlas support")
 def test_uvatlas():
     box = o3d.t.geometry.TriangleMesh.create_box()
     box.compute_uvatlas()

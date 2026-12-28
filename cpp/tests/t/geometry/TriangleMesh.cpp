@@ -1648,6 +1648,7 @@ TEST_P(TriangleMeshPermuteDevices, SamplePointsUniformly) {
     }
 }
 
+#ifdef WITH_UV_ATLAS
 TEST_P(TriangleMeshPermuteDevices, TangentSpace) {
     using ::testing::ElementsAre;
     core::Device device("CPU:0");
@@ -1757,6 +1758,7 @@ TEST_P(TriangleMeshPermuteDevices, ComputeAmbientOcclusion) {
     //                            &mesh, [](t::geometry::TriangleMesh*) {})},
     //                    "Mesh with AO texture");
 }
+#endif
 
 // Device-agnostic parity check: normal/area kernels on any non-CPU device
 // (CUDA/SYCL) should match the CPU oracle on the same mesh.
