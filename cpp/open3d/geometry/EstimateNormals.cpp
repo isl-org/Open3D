@@ -219,20 +219,20 @@ Eigen::Vector3d ComputeNormal(const Eigen::Matrix3d &covariance,
 // Disjoint set data structure to find cycles in graphs
 class DisjointSet {
 public:
-    DisjointSet(size_t size) : parent_(size), size_(size) {
+    explicit DisjointSet(size_t size) : parent_(size), size_(size, 1) {
         for (size_t idx = 0; idx < size; idx++) {
             parent_[idx] = idx;
-            size_[idx] = 0;
         }
     }
 
     // find representative element for given x
-    // using path compression
+    // using iterative path halving
     size_t Find(size_t x) {
-        if (x != parent_[x]) {
-            parent_[x] = Find(parent_[x]);
+        while (x != parent_[x]) {
+            parent_[x] = parent_[parent_[x]];
+            x = parent_[x];
         }
-        return parent_[x];
+        return x;
     }
 
     // combine two sets using size of sets
@@ -401,15 +401,17 @@ void PointCloud::OrientNormalsConsistentTangentPlane(
             const auto diff = points_[v0] - points_[v1];
             // penalization on normal-plane distance
             double dist = diff.squaredNorm();
-            double penalization = lambda * std::abs(diff.dot(normals_[v0]));
+            double normal_dist = std::abs(diff.dot(normals_[v0]));
+            double penalization = lambda * normal_dist;
 
             // if cos_alpha_tol < 1 some edges will be excluded. In particular
             // the ones connecting points that form an angle below a certain
             // threshold (defined by the cosine)
-            double cos_alpha =
-                    std::abs(diff.dot(normals_[v0])) / std::sqrt(dist);
-            if (cos_alpha > cos_alpha_tol)
-                dist = std::numeric_limits<double>::infinity();
+            if (dist > 0.0) {
+                double cos_alpha = normal_dist / std::sqrt(dist);
+                if (cos_alpha > cos_alpha_tol)
+                    dist = std::numeric_limits<double>::infinity();
+            }
 
             delaunay_graph.push_back(WeightedEdge(v0, v1, dist + penalization));
             graph_edges.insert(edge);
@@ -492,9 +494,10 @@ void PointCloud::OrientNormalsConsistentTangentPlane(
                 // if cos_alpha_tol < 1 some edges will be excluded. In
                 // particular the ones connecting points that form an angle
                 // below a certain threshold (defined by the cosine)
-                double cos_alpha =
-                        std::abs(diff.dot(normals_[v0])) / std::sqrt(dist);
-                if (cos_alpha > cos_alpha_tol) continue;
+                if (dist > 0.0) {
+                    double cos_alpha = normal_dist / std::sqrt(dist);
+                    if (cos_alpha > cos_alpha_tol) continue;
+                }
 
                 // if we are in a penalizing framework do not consider outliers
                 // in terms of distance from the plane (if any)

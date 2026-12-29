@@ -8,6 +8,9 @@
 #include "open3d/geometry/PointCloud.h"
 
 #include <algorithm>
+#include <cfenv>
+#include <cmath>
+#include <random>
 
 #include "open3d/camera/PinholeCameraIntrinsic.h"
 #include "open3d/data/Dataset.h"
@@ -1152,6 +1155,116 @@ TEST(PointCloud, OrientNormalsConsistentTangentPlane) {
                                                          {-b, c, -b},
                                                          {-c, -b, -b},
                                                          {c, -b, -b}}));
+}
+
+TEST(PointCloud, OrientNormalsConsistentTangentPlaneDuplicatePoints) {
+    // 4-point cloud with an exact duplicate exercises AddEdgeToDelaunayGraph
+    // via Qhull's 4-point shortcut where dist == 0.0.
+    geometry::PointCloud pcd4({
+            {0.0, 0.0, 0.0},
+            {0.0, 0.0, 0.0},
+            {1.0, 0.0, 0.0},
+            {0.0, 1.0, 1.0},
+    });
+    pcd4.normals_ = {{0.0, 0.0, 1.0},
+                     {0.0, 0.0, -1.0},
+                     {0.0, 0.0, 1.0},
+                     {0.0, 0.0, 1.0}};
+
+    std::feclearexcept(FE_ALL_EXCEPT);
+    pcd4.OrientNormalsConsistentTangentPlane(/*k=*/4, /*lambda=*/0.0,
+                                             /*cos_alpha_tol=*/0.5);
+    EXPECT_EQ(std::fetestexcept(FE_INVALID), 0);
+    for (const auto& normal : pcd4.normals_) {
+        EXPECT_TRUE(normal.allFinite());
+    }
+    EXPECT_GT(pcd4.normals_[0].dot(pcd4.normals_[1]), 0.99);
+
+    // Larger cloud with an exact duplicate exercises the kNN edge pass where
+    // dist == 0.0 for both default and penalized (lambda > 0) modes.
+    geometry::PointCloud pcd15({
+            {0, 0, 0},
+            {0, 0, 1},
+            {0, 1, 0},
+            {0, 1, 1},
+            {1, 0, 0},
+            {1, 0, 1},
+            {1, 1, 0},
+            {1, 1, 1},
+            {0.5, 0.5, -0.25},
+            {0.5, 0.5, 1.25},
+            {0.5, -0.25, 0.5},
+            {0.5, 1.25, 0.5},
+            {-0.25, 0.5, 0.5},
+            {1.25, 0.5, 0.5},
+            {0, 0, 0},
+    });
+    pcd15.EstimateNormals(geometry::KDTreeSearchParamKNN(/*knn=*/4));
+    pcd15.normals_.back() = -pcd15.normals_.front();
+
+    for (double lambda : {0.0, 1.0}) {
+        geometry::PointCloud copy = pcd15;
+        std::feclearexcept(FE_ALL_EXCEPT);
+        copy.OrientNormalsConsistentTangentPlane(/*k=*/4, lambda,
+                                                 /*cos_alpha_tol=*/0.9);
+        EXPECT_EQ(std::fetestexcept(FE_INVALID), 0);
+        for (const auto& normal : copy.normals_) {
+            EXPECT_TRUE(normal.allFinite());
+        }
+        EXPECT_GT(copy.normals_.front().dot(copy.normals_.back()), 0.99);
+    }
+}
+
+TEST(PointCloud, OrientNormalsConsistentTangentPlaneDegenerateChain) {
+    // Reverse-indexed 3D spine separated by triangle barriers forces kNN edges
+    // along the spine into monotonic Kruskal union order. With union-by-size
+    // initialized to 1 and iterative Find, DisjointSet stays balanced and uses
+    // O(1) stack space.
+    const size_t kSpineCount = 2000;
+    const size_t n_points = kSpineCount + (kSpineCount - 1) * 3;
+    geometry::PointCloud pcd;
+    pcd.points_.resize(n_points);
+    pcd.normals_.resize(n_points);
+
+    std::mt19937_64 rng(42);
+    std::uniform_real_distribution<double> jit(-1e-4, 1e-4);
+    for (size_t i = 0; i < kSpineCount; ++i) {
+        size_t idx = kSpineCount - 1 - i;
+        pcd.points_[idx] = Eigen::Vector3d(
+                2.0 * static_cast<double>(i) + jit(rng), jit(rng), jit(rng));
+        double angle = 0.01 + 0.65 * static_cast<double>(i) /
+                                      static_cast<double>(kSpineCount);
+        double sign = (i % 2 == 0) ? 1.0 : -1.0;
+        pcd.normals_[idx] =
+                Eigen::Vector3d(sign * std::sin(angle), 0.0, std::cos(angle))
+                        .normalized();
+    }
+
+    size_t bidx = kSpineCount;
+    const double rad = 0.15;
+    const double two_pi_over_3 = 2.09439510239319549;
+    for (size_t i = 0; i + 1 < kSpineCount; ++i) {
+        double bx = 2.0 * static_cast<double>(i) + 1.0;
+        for (int b = 0; b < 3; ++b) {
+            double ang = two_pi_over_3 * b + 0.1 * (i % 7);
+            pcd.points_[bidx] = Eigen::Vector3d(bx + jit(rng),
+                                                rad * std::cos(ang) + jit(rng),
+                                                rad * std::sin(ang) + jit(rng));
+            pcd.normals_[bidx] = Eigen::Vector3d(0.0, 1.0, 0.0);
+            ++bidx;
+        }
+    }
+
+    std::feclearexcept(FE_ALL_EXCEPT);
+    pcd.OrientNormalsConsistentTangentPlane(/*k=*/9);
+    EXPECT_EQ(std::fetestexcept(FE_INVALID), 0);
+    for (size_t i = 0; i < kSpineCount; ++i) {
+        EXPECT_TRUE(pcd.normals_[i].allFinite());
+        EXPECT_NEAR(pcd.normals_[i].norm(), 1.0, 1e-12);
+        if (i > 0) {
+            EXPECT_GT(pcd.normals_[i].dot(pcd.normals_[i - 1]), 0.0);
+        }
+    }
 }
 
 TEST(PointCloud, ComputePointCloudToPointCloudDistance) {
