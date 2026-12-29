@@ -599,10 +599,11 @@ void PointCloud::OrientNormalsConsistentTangentPlane(
 
         for (size_t bi = 0; bi < block_len; ++bi) {
             const size_t v0 = block_begin + bi;
-            if (++stamp == 0) {
+            if (stamp == std::numeric_limits<uint32_t>::max()) {
                 std::fill(seen_stamp.begin(), seen_stamp.end(), 0);
-                stamp = 1;
+                stamp = 0;
             }
+            ++stamp;
             seen_stamp[v0] = stamp;
             for (size_t ei = del_offsets[v0]; ei < del_offsets[v0 + 1]; ++ei) {
                 seen_stamp[del_adj[ei]] = stamp;
