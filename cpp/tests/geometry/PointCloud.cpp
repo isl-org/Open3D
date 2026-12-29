@@ -21,6 +21,7 @@
 #include "open3d/io/ImageIO.h"
 #include "open3d/io/PinholeCameraTrajectoryIO.h"
 #include "open3d/io/PointCloudIO.h"
+#include "open3d/utility/Parallel.h"
 #include "open3d/utility/Random.h"
 #include "open3d/visualization/utility/DrawGeometry.h"
 #include "tests/Tests.h"
@@ -1264,6 +1265,195 @@ TEST(PointCloud, OrientNormalsConsistentTangentPlaneDegenerateChain) {
         if (i > 0) {
             EXPECT_GT(pcd.normals_[i].dot(pcd.normals_[i - 1]), 0.0);
         }
+    }
+}
+
+TEST(PointCloud,
+     OrientNormalsConsistentTangentPlaneParameterizedAndDeterministic) {
+    // Noisy unit sphere with >256 points exercises the parallel kNN block path,
+    // Delaunay CSR/stamp deduplication, and O(k) quartile selection.
+    const size_t kNumPoints = 500;
+    geometry::PointCloud base;
+    base.points_.resize(kNumPoints);
+    base.normals_.resize(kNumPoints);
+
+    std::mt19937_64 rng(101);
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    std::normal_distribution<double> noise(0.0, 0.005);
+    const double golden_angle = 2.39996322972865332;
+    for (size_t i = 0; i < kNumPoints; ++i) {
+        double y = 1.0 - 2.0 * (static_cast<double>(i) + 0.5) /
+                                 static_cast<double>(kNumPoints);
+        double r = std::sqrt(std::max(0.0, 1.0 - y * y));
+        double theta = golden_angle * static_cast<double>(i);
+        double rad = 1.0 + noise(rng);
+        Eigen::Vector3d p(rad * r * std::cos(theta), rad * y,
+                          rad * r * std::sin(theta));
+        base.points_[i] = p;
+        double sign = (u01(rng) < 0.5) ? 1.0 : -1.0;
+        base.normals_[i] = sign * p.normalized();
+    }
+
+    struct ScopedMaxThreads {
+        explicit ScopedMaxThreads(int n) { utility::SetMaxThreads(n); }
+        ~ScopedMaxThreads() { utility::SetMaxThreads(0); }
+    };
+
+    for (const auto& params : std::vector<std::pair<double, double>>{
+                 {0.0, 1.0}, {1.0, 0.8}, {2.0, 0.5}}) {
+        const double lambda = params.first;
+        const double cos_alpha_tol = params.second;
+
+        geometry::PointCloud pcd_mt = base;
+        std::feclearexcept(FE_ALL_EXCEPT);
+        pcd_mt.OrientNormalsConsistentTangentPlane(/*k=*/10, lambda,
+                                                   cos_alpha_tol);
+        EXPECT_EQ(std::fetestexcept(FE_INVALID), 0);
+
+        geometry::PointCloud pcd_st = base;
+        {
+            ScopedMaxThreads single_thread(1);
+            pcd_st.OrientNormalsConsistentTangentPlane(/*k=*/10, lambda,
+                                                       cos_alpha_tol);
+        }
+
+        ASSERT_EQ(pcd_mt.normals_.size(), pcd_st.normals_.size());
+        for (size_t i = 0; i < kNumPoints; ++i) {
+            EXPECT_EQ(pcd_mt.normals_[i], pcd_st.normals_[i]);
+            EXPECT_TRUE(pcd_mt.normals_[i].allFinite());
+            EXPECT_NEAR(pcd_mt.normals_[i].norm(), 1.0, 1e-12);
+        }
+
+        if (cos_alpha_tol >= 0.8) {
+            size_t min_z_idx = 0;
+            for (size_t i = 1; i < kNumPoints; ++i) {
+                if (pcd_mt.points_[i].z() < pcd_mt.points_[min_z_idx].z()) {
+                    min_z_idx = i;
+                }
+            }
+            double ref_sign = pcd_mt.normals_[min_z_idx].dot(
+                                      pcd_mt.points_[min_z_idx]) >= 0.0
+                                      ? 1.0
+                                      : -1.0;
+            for (size_t i = 0; i < kNumPoints; ++i) {
+                EXPECT_GT(pcd_mt.normals_[i].dot(
+                                  ref_sign * pcd_mt.points_[i].normalized()),
+                          0.0);
+            }
+        }
+    }
+}
+
+TEST(PointCloud, OrientNormalsConsistentTangentPlaneGraphEdgeRules) {
+    // 1. Two separated clusters with k smaller than cluster size: only the
+    //    Delaunay Euclidean MST bridges the clusters (catches missing Delaunay
+    //    edges, premature Kruskal termination, and inverted Delaunay cone
+    //    filtering).
+    {
+        geometry::PointCloud pcd({
+                // Cluster 1 near x = 0 (min-z seed is index 0)
+                {0.0, 0.0, -0.5},
+                {0.4, 0.0, 0.0},
+                {0.0, 0.4, 0.0},
+                {0.0, 0.0, 0.4},
+                {0.2, 0.2, 0.1},
+                // Cluster 2 near x = 20 (initially flipped normals)
+                {20.0, 0.0, 0.0},
+                {20.4, 0.0, 0.0},
+                {20.0, 0.4, 0.0},
+                {20.0, 0.0, 0.4},
+                {20.2, 0.2, 0.1},
+        });
+        pcd.normals_ = {
+                {0, 0, -1}, {0, 0, -1}, {0, 0, -1}, {0, 0, -1}, {0, 0, -1},
+                {0, 0, 1},  {0, 0, 1},  {0, 0, 1},  {0, 0, 1},  {0, 0, 1},
+        };
+        pcd.OrientNormalsConsistentTangentPlane(/*k=*/4, /*lambda=*/0.0,
+                                                /*cos_alpha_tol=*/0.5);
+        for (size_t i = 0; i < pcd.normals_.size(); ++i) {
+            EXPECT_LT(pcd.normals_[i].z(), -0.99);
+        }
+    }
+
+    // 2. Non-Delaunay kNN edge blocked by a 3-point orthogonal-normal barrier:
+    //    exercises kNN cos_alpha_tol filtering and lambda != 0 quartile IQR
+    //    filtering (q1, q3 selection).
+    {
+        geometry::PointCloud pcd({
+                {0.0, 0.0, -0.50},     // 0: A (global min-z seed)
+                {2.0, 0.0, -0.10},     // 1: C (normal_dist = 0.40, flipped)
+                {1.0, 0.15, -0.30},    // 2: barrier
+                {1.0, -0.075, -0.17},  // 3: barrier
+                {1.0, -0.075, -0.43},  // 4: barrier
+                {-0.1, 0.0, -0.49},    // 5: near A, normal_dist = 0.01
+                {-0.2, 0.05, -0.49},   // 6: near A, normal_dist = 0.01
+                {-0.3, -0.05, -0.49},  // 7: near A, normal_dist = 0.01
+                {-0.4, 0.02, -0.15},   // 8: near A, normal_dist = 0.35
+                {-0.5, -0.02, -0.05},  // 9: near A, normal_dist = 0.45
+                {-0.6, 0.03, 0.00},    // 10: near A, normal_dist = 0.50
+        });
+        pcd.normals_ = {
+                {0, 0, -1}, {0, 0, 1}, {0, 1, 0}, {0, 1, 0},
+                {0, 1, 0},  {0, 1, 0}, {0, 1, 0}, {0, 1, 0},
+                {0, 1, 0},  {0, 1, 0}, {0, 1, 0},
+        };
+        pcd.OrientNormalsConsistentTangentPlane(/*k=*/11, /*lambda=*/1.0,
+                                                /*cos_alpha_tol=*/0.5);
+        EXPECT_LT(pcd.normals_[0].z(), -0.99);
+        EXPECT_LT(pcd.normals_[1].z(), -0.99);
+    }
+
+    // 3. Non-EMST Delaunay edge (longer edge of an acute triangle) must remain
+    //    marked as seen from both endpoints during the kNN pass so it is not
+    //    re-inserted with a lower normal weight (catches missing reverse CSR
+    //    edges or broken seen_stamp deduplication). Place u and v at non-zero
+    //    indices (2 and 3) so zero-initialized slots cannot mask missing data.
+    {
+        for (bool swap_order : {false, true}) {
+            std::vector<Eigen::Vector3d> pts = {
+                    {0.8, 0.5, 0.0},    // 0: w (EMST bridge: dist(u,w)<1.6)
+                    {0.8, 0.2, 0.7},    // 1: apex for 3D tetrahedron
+                    {0.0, 0.0, -0.01},  // 2: u (min-z seed)
+                    {1.6, 0.0, 0.0},    // 3: v (non-EMST Delaunay neighbor)
+            };
+            std::vector<Eigen::Vector3d> nrms = {
+                    {0, 1, 0},
+                    {1, 0, 0},
+                    {0, 0, -1},
+                    {0, 0, 1},
+            };
+            if (swap_order) {
+                std::swap(pts[2], pts[3]);
+                std::swap(nrms[2], nrms[3]);
+            }
+            geometry::PointCloud pcd(pts);
+            pcd.normals_ = nrms;
+            pcd.OrientNormalsConsistentTangentPlane(/*k=*/4);
+            size_t v_idx = swap_order ? 2 : 3;
+            EXPECT_GT(pcd.normals_[v_idx].z(), 0.99);
+        }
+    }
+
+    // 4. Delaunay cos_alpha_tol filtering with k=1 (no extra kNN edges):
+    //    the short vertical edge (0, 1) exceeds cos_alpha_tol = 0.5 and must
+    //    be rejected so the EMST routes v0 -> v2 -> v1 instead of v0 -> v1.
+    {
+        geometry::PointCloud pcd({
+                {0.0, 0.0, -1.0},  // 0: min-z seed
+                {0.0, 0.0, 0.0},   // 1: directly above v0 (cos_alpha = 1.0)
+                {2.0, 0.0, 0.0},   // 2: oblique neighbor (cos_alpha < 0.5)
+                {1.0, 10.0, 0.0},  // 3: non-coplanar vertex for tetrahedron
+        });
+        pcd.normals_ = {
+                {0.0, 0.0, -1.0},
+                Eigen::Vector3d(0.0, 0.2, 0.98).normalized(),
+                {0.0, 1.0, 0.0},
+                {1.0, 0.0, 0.0},
+        };
+        pcd.OrientNormalsConsistentTangentPlane(/*k=*/1, /*lambda=*/0.0,
+                                                /*cos_alpha_tol=*/0.5);
+        EXPECT_LT(pcd.normals_[0].z(), -0.99);
+        EXPECT_GT(pcd.normals_[1].z(), 0.9);
     }
 }
 
