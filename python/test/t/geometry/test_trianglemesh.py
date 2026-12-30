@@ -673,6 +673,17 @@ def test_hole_filling():
     assert filled.to_legacy().is_watertight()
 
 
+def test_compute_convex_hull_joggle_inputs():
+    # All vertices are coplanar, so Qhull only succeeds with joggled input.
+    mesh = o3d.t.geometry.TriangleMesh()
+    mesh.vertex.positions = o3c.Tensor([[0.0, 0, 0], [1, 0, 0], [0, 1, 0],
+                                        [1, 1, 0]])
+    with pytest.raises(RuntimeError):
+        mesh.compute_convex_hull()
+    hull = mesh.compute_convex_hull(joggle_inputs=True)
+    assert len(hull.triangle.indices) > 0
+
+
 def test_uvatlas():
     box = o3d.t.geometry.TriangleMesh.create_box()
     box.compute_uvatlas()
