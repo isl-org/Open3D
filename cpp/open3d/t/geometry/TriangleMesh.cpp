@@ -643,7 +643,7 @@ TriangleMesh TriangleMesh::To(const core::Device &device, bool copy) const {
 
 TriangleMesh TriangleMesh::ComputeConvexHull(bool joggle_inputs) const {
     PointCloud pcd(GetVertexPositions());
-    return pcd.ComputeConvexHull();
+    return pcd.ComputeConvexHull(joggle_inputs);
 }
 
 TriangleMesh TriangleMesh::ClipPlane(const core::Tensor &point,

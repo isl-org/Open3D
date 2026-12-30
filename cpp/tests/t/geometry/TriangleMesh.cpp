@@ -1569,6 +1569,15 @@ TEST_P(TriangleMeshPermuteDevices, RemoveNonManifoldEdges) {
     EXPECT_TRUE(mesh.GetTriangleAttr("labels").AllClose(expected_labels));
 }
 
+TEST_P(TriangleMeshPermuteDevices, ComputeConvexHullJoggleInputs) {
+    // All vertices are coplanar, so Qhull only succeeds with joggled input.
+    t::geometry::TriangleMesh mesh(GetParam());
+    mesh.SetVertexPositions(core::Tensor::Init<double>(
+            {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {1, 1, 0}}, GetParam()));
+    EXPECT_ANY_THROW(mesh.ComputeConvexHull());
+    EXPECT_NO_THROW(mesh.ComputeConvexHull(/*joggle_inputs=*/true));
+}
+
 TEST_P(TriangleMeshPermuteDevices, SamplePointsUniformly) {
     auto mesh_empty = t::geometry::TriangleMesh();
     EXPECT_THROW(mesh_empty.SamplePointsUniformly(100), std::runtime_error);
