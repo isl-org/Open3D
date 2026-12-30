@@ -92,9 +92,12 @@ def pose_estimation(source_rgbd_image, target_rgbd_image,
         if mask[i]:
             xyz_s = get_xyz_from_pts(pts_s[i, :], depth_s, pp_x, pp_y,
                                      focal_input)
-            pts_xyz_s[:, cnt] = xyz_s
             xyz_t = get_xyz_from_pts(pts_t[i, :], depth_t, pp_x, pp_y,
                                      focal_input)
+            if not (np.isfinite(xyz_s[2]) and xyz_s[2] > 0 and
+                    np.isfinite(xyz_t[2]) and xyz_t[2] > 0):
+                continue
+            pts_xyz_s[:, cnt] = xyz_s
             pts_xyz_t[:, cnt] = xyz_t
             cnt = cnt + 1
     pts_xyz_s = pts_xyz_s[:, :cnt]
@@ -227,12 +230,15 @@ def get_xyz_from_pts(pts_row, depth, px, py, focal):
     if u0 > 0 and u0 < width - 1 and v0 > 0 and v0 < height - 1:
         up = pts_row[0] - u0
         vp = pts_row[1] - v0
-        d0 = depth[v0, u0]
-        d1 = depth[v0, u0 + 1]
-        d2 = depth[v0 + 1, u0]
-        d3 = depth[v0 + 1, u0 + 1]
-        d = (1 - vp) * (d1 * up + d0 * (1 - up)) + vp * (d3 * up + d2 *
-                                                         (1 - up))
+        samples = depth[v0:v0 + 2, u0:u0 + 2]
+        weights = np.array([[(1 - up) * (1 - vp), up * (1 - vp)],
+                            [(1 - up) * vp, up * vp]])
+        # A hole only invalidates the match if it contributes to the depth.
+        used = weights > 0
+        values = samples[used]
+        if not np.all(np.isfinite(values) & (values > 0)):
+            return [0, 0, 0]
+        d = np.dot(weights[used], values)
         return get_xyz_from_uv(u, v, d, px, py, focal)
     else:
         return [0, 0, 0]
