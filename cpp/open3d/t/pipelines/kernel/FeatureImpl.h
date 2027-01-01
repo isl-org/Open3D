@@ -43,7 +43,7 @@ OPEN3D_HOST_DEVICE void ComputePairFeature(const scalar_t *p1,
 
     scalar_t angle1 = core::linalg::kernel::dot_3x1(n1, dp2p1) / feature[3];
     scalar_t angle2 = core::linalg::kernel::dot_3x1(n2, dp2p1) / feature[3];
-    if (acos(fabs(angle1)) > acos(fabs(angle2))) {
+    if (fabs(angle1) < fabs(angle2)) {
         n1_copy[0] = n2[0];
         n1_copy[1] = n2[1];
         n1_copy[2] = n2[2];
