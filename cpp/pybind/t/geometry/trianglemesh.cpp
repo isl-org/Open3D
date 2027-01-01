@@ -1359,6 +1359,10 @@ Note:
     On CUDA, ``RaycastingScene`` is not yet supported and this method raises
     an error instead of falling back silently. Call ``mesh.to("CPU:0")``
     explicitly to run on CPU.
+    Because the broadphase casts mesh edges as Float32 rays via Embree,
+    strictly coplanar overlapping triangles with no edge crossings (and rare
+    boundary hits with slightly negative ``t_hit`` from Float64 to Float32
+    rounding) may not be reported.
 
 Returns:
     bool: True if the mesh has self-intersecting non-adjacent triangles.)");
@@ -1377,6 +1381,10 @@ Note:
     On CUDA, ``RaycastingScene`` is not yet supported and this method raises
     an error instead of falling back silently. Call ``mesh.to("CPU:0")``
     explicitly to run on CPU.
+    Because the broadphase casts mesh edges as Float32 rays via Embree,
+    strictly coplanar overlapping triangles with no edge crossings (and rare
+    boundary hits with slightly negative ``t_hit`` from Float64 to Float32
+    rounding) may not be reported.
 
 Returns:
     open3d.core.Tensor: Tensor of shape (K, 2) with sorted face pairs

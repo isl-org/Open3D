@@ -826,12 +826,9 @@ public:
     ///   \text{F-Score: } F(X,Y|d) &=& \frac{2 P(X,Y|d) R(X,Y|d)}{P(X,Y|d) +
     ///   R(X,Y|d)}
     /// \f}
-
-    /// \brief Compute various metrics between two point clouds.
     ///
-    /// Supports ChamferDistance, HausdorffDistance, FScore, and
-    /// NormalConsistency (Mescheder et al., "Occupancy Networks: Learning 3D
-    /// Reconstruction in Function Space", CVPR 2019). NormalConsistency
+    /// Also supports NormalConsistency (Mescheder et al., "Occupancy Networks:
+    /// Learning 3D Reconstruction in Function Space", CVPR 2019), which
     /// requires point normals on both point clouds.
     ///
     /// \param pcd2 Other point cloud to compare with.

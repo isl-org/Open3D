@@ -2239,6 +2239,10 @@ TopologyMetrics TriangleMesh::ComputeTopologyMetrics(
     kernel::trianglemesh::TopologyMetricsResult k_res;
     if (HasVertexPositions() && HasTriangleIndices() &&
         GetTriangleIndices().GetLength() > 0) {
+        if (need_flip && ref_face_normals.NumElements() > 0) {
+            core::AssertTensorShape(ref_face_normals,
+                                    {GetTriangleIndices().GetLength(), 3});
+        }
         const core::Device device = GetDevice();
         core::Tensor verts = GetVertexPositions().Contiguous();
         core::Tensor tris = GetTriangleIndices().Contiguous();
@@ -2442,6 +2446,19 @@ UVAtlasMetrics TriangleMesh::ComputeUVAtlasMetrics(
     kernel::trianglemesh::UVAtlasMetricsResult k_res;
     if (uvs.GetLength() > 0) {
         const core::Device device = GetDevice();
+        if (need_density) {
+            if (!HasVertexPositions() || !HasTriangleIndices()) {
+                utility::LogError(
+                        "TexelDensity requires vertex positions and triangle "
+                        "indices.");
+            }
+            if (GetTriangleIndices().GetLength() != uvs.GetLength()) {
+                utility::LogError(
+                        "triangle 'texture_uvs' length ({}) must match "
+                        "triangle indices length ({}).",
+                        uvs.GetLength(), GetTriangleIndices().GetLength());
+            }
+        }
         core::Tensor verts = need_density ? GetVertexPositions().Contiguous()
                                           : core::Tensor({0, 3}, core::Float32,
                                                          device);

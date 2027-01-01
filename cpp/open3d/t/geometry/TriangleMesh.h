@@ -1251,6 +1251,10 @@ public:
     /// \note On CUDA, RaycastingScene is not yet supported and this method
     /// raises an error rather than falling back silently; call
     /// `.To(core::Device("CPU:0"))` explicitly to run on CPU.
+    /// \note Because the broadphase casts mesh edges as Float32 rays via
+    /// Embree, strictly coplanar overlapping triangles with no edge crossings
+    /// (and rare boundary hits with slightly negative t_hit from Float64 to
+    /// Float32 rounding) may not be reported.
     bool IsSelfIntersecting() const;
 
     /// Returns sorted, deduplicated pairs {f0, f1} (f0 < f1) of intersecting
@@ -1263,6 +1267,10 @@ public:
     /// \note On CUDA, RaycastingScene is not yet supported and this method
     /// raises an error rather than falling back silently; call
     /// `.To(core::Device("CPU:0"))` explicitly to run on CPU.
+    /// \note Because the broadphase casts mesh edges as Float32 rays via
+    /// Embree, strictly coplanar overlapping triangles with no edge crossings
+    /// (and rare boundary hits with slightly negative t_hit from Float64 to
+    /// Float32 rounding) may not be reported.
     core::Tensor GetSelfIntersectingTriangles() const;
 
     /// Returns true if the mesh is watertight: closed edge-manifold,

@@ -2341,7 +2341,7 @@ OPEN3D_HOST_DEVICE inline int32_t DevRoundClampedI32(double x) {
 }
 
 OPEN3D_HOST_DEVICE inline uint64_t DoubleToOrderedU64NonNeg(double x) {
-    if (x < 0.0) x = 0.0;
+    if (x <= 0.0) return 0ULL;  // Normalizes negative values and -0.0.
 #if defined(__CUDA_ARCH__)
     return static_cast<uint64_t>(__double_as_longlong(x));
 #elif defined(SYCL_LANGUAGE_VERSION)
@@ -2650,6 +2650,35 @@ OPEN3D_HOST_DEVICE inline bool TriangleTriangle3dDevice(const double p0[3],
     return !(isect1_1 < isect2_0 || isect2_1 < isect1_0);
 }
 
+OPEN3D_HOST_DEVICE inline int32_t GetNeighborFaceDevice(
+        int32_t f,
+        int32_t eid,
+        const int32_t* off_ptr,
+        const int32_t* val_ptr) {
+    const int32_t es = off_ptr[eid];
+    const int32_t ee = off_ptr[eid + 1];
+    if (ee - es != 2) return int32_t(-1);
+    const int32_t fa = val_ptr[es] / 3;
+    const int32_t fb = val_ptr[es + 1] / 3;
+    return (fa == f) ? fb : fa;
+}
+
+OPEN3D_HOST_DEVICE inline void GetIncidentEdgesDevice(
+        int32_t f,
+        int32_t v,
+        const int32_t* tris_ptr,
+        const int32_t* c2e_ptr,
+        int32_t& ea,
+        int32_t& eb) {
+    int32_t k = 0;
+    if (tris_ptr[3 * f + 1] == v)
+        k = 1;
+    else if (tris_ptr[3 * f + 2] == v)
+        k = 2;
+    ea = c2e_ptr[3 * f + k];
+    eb = c2e_ptr[3 * f + ((k + 2) % 3)];
+}
+
 inline TopologyMetricsResult ComputeTopologyMetricsImpl(
         const core::Tensor& vertices,
         const core::Tensor& triangles,
@@ -2672,10 +2701,12 @@ inline TopologyMetricsResult ComputeTopologyMetricsImpl(
 
     const bool has_ref = ref_face_normals.NumElements() > 0;
     if (need_flipped_winding_faces && has_ref &&
-        ref_face_normals.NumElements() != num_tris * 3) {
+        (ref_face_normals.NumDims() != 2 ||
+         ref_face_normals.GetShape(0) != num_tris ||
+         ref_face_normals.GetShape(1) != 3)) {
         utility::LogError(
-                "ref_face_normals must have shape ({}, 3), got {} elements.",
-                num_tris, ref_face_normals.NumElements());
+                "ref_face_normals must have shape ({}, 3), got {}.", num_tris,
+                ref_face_normals.GetShape().ToString());
     }
 
     const bool need_verts_f64 =
@@ -2876,33 +2907,17 @@ inline TopologyMetricsResult ComputeTopologyMetricsImpl(
                     continue;
                 }
 
-                auto get_neighbor_face = [&](int32_t f, int32_t eid) {
-                    const int32_t es = off_ptr[eid];
-                    const int32_t ee = off_ptr[eid + 1];
-                    if (ee - es != 2) return int32_t(-1);
-                    const int32_t fa = val_ptr[es] / 3;
-                    const int32_t fb = val_ptr[es + 1] / 3;
-                    return (fa == f) ? fb : fa;
-                };
-                auto get_incident_edges = [&](int32_t f, int32_t& ea,
-                                              int32_t& eb) {
-                    int32_t k = 0;
-                    if (tris_ptr[3 * f + 1] == static_cast<int32_t>(v))
-                        k = 1;
-                    else if (tris_ptr[3 * f + 2] == static_cast<int32_t>(v))
-                        k = 2;
-                    ea = c2e_ptr[3 * f + k];
-                    eb = c2e_ptr[3 * f + ((k + 2) % 3)];
-                };
-
+                const int32_t v_i32 = static_cast<int32_t>(v);
                 const int32_t f_start = vff_ptr[s];
                 int32_t ea0 = 0, eb0 = 0;
-                get_incident_edges(f_start, ea0, eb0);
+                GetIncidentEdgesDevice(f_start, v_i32, tris_ptr, c2e_ptr, ea0,
+                                       eb0);
                 int32_t visited = 1;
                 bool closed = false;
 
                 int32_t prev = f_start;
-                int32_t cur = get_neighbor_face(f_start, ea0);
+                int32_t cur =
+                        GetNeighborFaceDevice(f_start, ea0, off_ptr, val_ptr);
                 while (cur >= 0 && visited <= deg) {
                     if (cur == f_start) {
                         closed = true;
@@ -2910,23 +2925,29 @@ inline TopologyMetricsResult ComputeTopologyMetricsImpl(
                     }
                     visited += 1;
                     int32_t ea = 0, eb = 0;
-                    get_incident_edges(cur, ea, eb);
-                    const int32_t na = get_neighbor_face(cur, ea);
-                    const int32_t nb = get_neighbor_face(cur, eb);
+                    GetIncidentEdgesDevice(cur, v_i32, tris_ptr, c2e_ptr, ea,
+                                           eb);
+                    const int32_t na =
+                            GetNeighborFaceDevice(cur, ea, off_ptr, val_ptr);
+                    const int32_t nb =
+                            GetNeighborFaceDevice(cur, eb, off_ptr, val_ptr);
                     const int32_t next = (na == prev) ? nb : na;
                     prev = cur;
                     cur = next;
                 }
                 if (!closed) {
                     prev = f_start;
-                    cur = get_neighbor_face(f_start, eb0);
+                    cur = GetNeighborFaceDevice(f_start, eb0, off_ptr, val_ptr);
                     while (cur >= 0 && visited <= deg) {
                         if (cur == f_start) break;
                         visited += 1;
                         int32_t ea = 0, eb = 0;
-                        get_incident_edges(cur, ea, eb);
-                        const int32_t na = get_neighbor_face(cur, ea);
-                        const int32_t nb = get_neighbor_face(cur, eb);
+                        GetIncidentEdgesDevice(cur, v_i32, tris_ptr, c2e_ptr,
+                                               ea, eb);
+                        const int32_t na = GetNeighborFaceDevice(
+                                cur, ea, off_ptr, val_ptr);
+                        const int32_t nb = GetNeighborFaceDevice(
+                                cur, eb, off_ptr, val_ptr);
                         const int32_t next = (na == prev) ? nb : na;
                         prev = cur;
                         cur = next;
@@ -3077,8 +3098,8 @@ inline TopologyMetricsResult ComputeTopologyMetricsImpl(
 
         if (need_is_orientable) {
             core::Tensor non_orientable =
-                    core::Tensor::Zeros({1}, core::Int32, device);
-            int32_t* no_ptr = non_orientable.GetDataPtr<int32_t>();
+                    core::Tensor::Zeros({1}, core::UInt32, device);
+            uint32_t* no_ptr = non_orientable.GetDataPtr<uint32_t>();
             core::ParallelFor(device, num_edges, [=] OPEN3D_DEVICE(int64_t eid) {
                 const int32_t s = off_ptr[eid];
                 const int32_t e = off_ptr[eid + 1];
@@ -3094,10 +3115,10 @@ inline TopologyMetricsResult ComputeTopologyMetricsImpl(
                 const uint32_t p1 = state_ptr[f1] & 1u;
                 const uint32_t rel = (tris_ptr[c0] == tris_ptr[c1]) ? 1u : 0u;
                 if (r0 == r1 && ((p0 ^ p1) != rel)) {
-                    *no_ptr = 1;
+                    AtomicCASU32(no_ptr, 0u, 1u);
                 }
             });
-            res.is_orientable = (non_orientable.Item<int32_t>() == 0);
+            res.is_orientable = (non_orientable.Item<uint32_t>() == 0u);
         }
     }
 
@@ -3183,8 +3204,8 @@ inline core::Tensor FilterSelfIntersectionsImpl(
     const float* thit_ptr = thit_c.GetDataPtr<float>();
 
     if (first_only) {
-        core::Tensor found = core::Tensor::Zeros({1}, core::Int32, device);
-        int32_t* found_ptr = found.GetDataPtr<int32_t>();
+        core::Tensor found = core::Tensor::Zeros({1}, core::UInt32, device);
+        uint32_t* found_ptr = found.GetDataPtr<uint32_t>();
         core::ParallelFor(device, num_hits, [=] OPEN3D_DEVICE(int64_t h) {
             const float t = thit_ptr[h];
             if (!(t >= 0.0f && t <= 1.0f + 1e-4f)) return;
@@ -3209,12 +3230,12 @@ inline core::Tensor FilterSelfIntersectionsImpl(
                             verts_ptr + 3 * a0, verts_ptr + 3 * a1,
                             verts_ptr + 3 * a2, verts_ptr + 3 * b0,
                             verts_ptr + 3 * b1, verts_ptr + 3 * b2)) {
-                    *found_ptr = 1;
+                    AtomicCASU32(found_ptr, 0u, 1u);
                     return;
                 }
             }
         });
-        return found;
+        return found.To(core::Int32);
     }
 
     // Full pair extraction: expand (hit h, incident face f1) slots via scan.
@@ -3582,6 +3603,10 @@ inline UVAtlasMetricsResult ComputeUVAtlasMetricsImpl(
             const double max_yf = y0 > y1 ? (y0 > y2 ? y0 : y2)
                                           : (y1 > y2 ? y1 : y2);
 
+            if (!(min_xf >= -1e18 && max_xf <= 1e18 && min_yf >= -1e18 &&
+                  max_yf <= 1e18)) {
+                return;  // Reject NaN/Inf/extreme UV coordinates before cast.
+            }
             int64_t min_x = static_cast<int64_t>(floor(min_xf));
             int64_t max_x = static_cast<int64_t>(ceil(max_xf));
             int64_t min_y = static_cast<int64_t>(floor(min_yf));
