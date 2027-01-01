@@ -53,6 +53,9 @@ void LaunchIndexAddContiguousSYCLKernel(sycl::queue& queue,
     // where a 2D launch with WG_X=256 would waste >98% of subgroup lanes.
     if (broadcasting_elems <= 4) {
         const int64_t total_workloads = index_length * broadcasting_elems;
+        if (total_workloads <= 0) {
+            return;
+        }
         constexpr int kWG1D = 256;
         const int64_t global_1d = round_up(total_workloads, int64_t(kWG1D));
         queue.submit([&](sycl::handler& cgh) {

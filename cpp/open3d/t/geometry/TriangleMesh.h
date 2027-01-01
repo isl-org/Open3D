@@ -726,6 +726,7 @@ public:
     /// rendering. When \p crease_angle_deg is in (0, 180), vertices are split
     /// along sharp creases where adjacent face normals diverge by more than
     /// \p crease_angle_deg degrees, and normals are interior-angle weighted.
+    /// Values <= 0.0 or >= 180.0 use the unsplit smooth vertex-normal path.
     ///
     /// Based on:
     /// - Thurmer & Wuthrich, "Computing Vertex Normals from Polygonal Facets",
@@ -1129,12 +1130,19 @@ public:
     /// signed Hook-and-Compress parity propagation (Shiloach & Vishkin, 1982;
     /// Xiang et al., arXiv:2512.14692, 2025), closed-shell signed volume, and
     /// optional reference normals for open shells.
+    ///
+    /// \param ref_face_normals Optional tensor of shape {num_tris, 3} on the
+    /// same device as the mesh used to orient open shells.
     TriangleMesh &OrientTriangles(
             const core::Tensor &ref_face_normals = core::Tensor());
 
     /// Partitions faces into normal-cone charts and stores "chart_ids" Int32
     /// triangle attribute (Garland et al., I3D 2001; Sander et al., SGP 2003;
     /// Xiang et al., arXiv:2512.14692, 2025).
+    ///
+    /// \note \p refine_iterations, \p global_iterations, and
+    /// \p smooth_strength are currently ignored and retained for API
+    /// compatibility.
     int ComputeCharts(double threshold_cone_half_angle_rad = M_PI / 2.0,
                       int refine_iterations = 0,
                       int global_iterations = 1,

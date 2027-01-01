@@ -24,6 +24,14 @@
 #include <tbb/parallel_sort.h>
 
 #include <vector>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#pragma intrinsic(_InterlockedCompareExchange)
+#pragma intrinsic(_InterlockedCompareExchange64)
+#pragma intrinsic(_InterlockedExchange)
+#pragma intrinsic(_InterlockedExchangeAdd)
+#pragma intrinsic(_InterlockedOr)
+#endif
 #endif
 
 #include "open3d/Macro.h"
@@ -223,6 +231,93 @@ OPEN3D_HOST_DEVICE inline T DevClamp(T x, T lo, T hi) {
     return x < lo ? lo : (x > hi ? hi : x);
 }
 
+template <typename T>
+OPEN3D_HOST_DEVICE inline T DevSqrt(T x) {
+#if defined(SYCL_LANGUAGE_VERSION)
+    return sycl::sqrt(x);
+#elif defined(__CUDA_ARCH__)
+    return ::sqrt(x);
+#else
+    return std::sqrt(x);
+#endif
+}
+
+template <typename T>
+OPEN3D_HOST_DEVICE inline T DevAcos(T x) {
+#if defined(SYCL_LANGUAGE_VERSION)
+    return sycl::acos(x);
+#elif defined(__CUDA_ARCH__)
+    return ::acos(x);
+#else
+    return std::acos(x);
+#endif
+}
+
+template <typename T>
+OPEN3D_HOST_DEVICE inline T DevFabs(T x) {
+#if defined(SYCL_LANGUAGE_VERSION)
+    return sycl::fabs(x);
+#elif defined(__CUDA_ARCH__)
+    return ::fabs(x);
+#else
+    return std::fabs(x);
+#endif
+}
+
+OPEN3D_HOST_DEVICE inline uint32_t AtomicLoadU32(const uint32_t* addr) {
+#if defined(__CUDA_ARCH__)
+#if __CUDA_ARCH__ >= 700
+    uint32_t val;
+    asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(val) : "l"(addr));
+    return val;
+#else
+    return atomicOr(const_cast<uint32_t*>(addr), 0u);
+#endif
+#elif defined(SYCL_LANGUAGE_VERSION)
+    return sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+                            sycl::memory_scope::device,
+                            sycl::access::address_space::global_space>(
+                   *const_cast<uint32_t*>(addr))
+            .load();
+#elif defined(_MSC_VER)
+    static_assert(sizeof(long) == sizeof(uint32_t),
+                  "Expected long to be 32 bits.");
+    return static_cast<uint32_t>(_InterlockedOr(
+            reinterpret_cast<long volatile*>(const_cast<uint32_t*>(addr)), 0L));
+#else
+    return __atomic_load_n(addr, __ATOMIC_RELAXED);
+#endif
+}
+
+OPEN3D_HOST_DEVICE inline void AtomicStoreU32(uint32_t* addr, uint32_t val) {
+#if defined(__CUDA_ARCH__)
+#if __CUDA_ARCH__ >= 700
+    asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" ::"l"(addr), "r"(val));
+#else
+    atomicExch(addr, val);
+#endif
+#elif defined(SYCL_LANGUAGE_VERSION)
+    sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+                     sycl::memory_scope::device,
+                     sycl::access::address_space::global_space>(*addr)
+            .store(val);
+#elif defined(_MSC_VER)
+    static_assert(sizeof(long) == sizeof(uint32_t),
+                  "Expected long to be 32 bits.");
+    _InterlockedExchange(reinterpret_cast<long volatile*>(addr),
+                         static_cast<long>(val));
+#else
+    __atomic_store_n(addr, val, __ATOMIC_RELAXED);
+#endif
+}
+
+OPEN3D_HOST_DEVICE inline void AtomicSetFlagI32(int32_t* addr) {
+    uint32_t* uaddr = reinterpret_cast<uint32_t*>(addr);
+    if (AtomicLoadU32(uaddr) == 0u) {
+        AtomicStoreU32(uaddr, 1u);
+    }
+}
+
 OPEN3D_HOST_DEVICE inline uint32_t AtomicFetchMinU32(uint32_t* addr,
                                                    uint32_t val) {
 #if defined(__CUDA_ARCH__)
@@ -232,6 +327,20 @@ OPEN3D_HOST_DEVICE inline uint32_t AtomicFetchMinU32(uint32_t* addr,
                             sycl::memory_scope::device,
                             sycl::access::address_space::global_space>(*addr)
             .fetch_min(val);
+#elif defined(_MSC_VER)
+    static_assert(sizeof(long) == sizeof(uint32_t),
+                  "Expected long to be 32 bits.");
+    long prev = _InterlockedOr(reinterpret_cast<long volatile*>(addr), 0L);
+    while (val < static_cast<uint32_t>(prev)) {
+        long cur = _InterlockedCompareExchange(
+                reinterpret_cast<long volatile*>(addr),
+                static_cast<long>(val), prev);
+        if (cur == prev) {
+            return static_cast<uint32_t>(prev);
+        }
+        prev = cur;
+    }
+    return static_cast<uint32_t>(prev);
 #else
     uint32_t prev = __atomic_load_n(addr, __ATOMIC_RELAXED);
     while (val < prev &&
@@ -253,6 +362,19 @@ OPEN3D_HOST_DEVICE inline uint64_t AtomicFetchMinU64(uint64_t* addr,
                             sycl::memory_scope::device,
                             sycl::access::address_space::global_space>(*addr)
             .fetch_min(val);
+#elif defined(_MSC_VER)
+    __int64 prev = _InterlockedCompareExchange64(
+            reinterpret_cast<__int64 volatile*>(addr), 0LL, 0LL);
+    while (val < static_cast<uint64_t>(prev)) {
+        __int64 cur = _InterlockedCompareExchange64(
+                reinterpret_cast<__int64 volatile*>(addr),
+                static_cast<__int64>(val), prev);
+        if (cur == prev) {
+            return static_cast<uint64_t>(prev);
+        }
+        prev = cur;
+    }
+    return static_cast<uint64_t>(prev);
 #else
     uint64_t prev = __atomic_load_n(addr, __ATOMIC_RELAXED);
     while (val < prev &&
@@ -275,6 +397,12 @@ OPEN3D_HOST_DEVICE inline uint32_t AtomicCASU32(uint32_t* addr,
                      sycl::access::address_space::global_space>(*addr)
             .compare_exchange_strong(exp, desired);
     return exp;
+#elif defined(_MSC_VER)
+    static_assert(sizeof(long) == sizeof(uint32_t),
+                  "Expected long to be 32 bits.");
+    return static_cast<uint32_t>(_InterlockedCompareExchange(
+            reinterpret_cast<long volatile*>(addr),
+            static_cast<long>(desired), static_cast<long>(expected)));
 #else
     uint32_t exp = expected;
     __atomic_compare_exchange_n(addr, &exp, desired, false, __ATOMIC_RELAXED,
@@ -292,6 +420,11 @@ OPEN3D_HOST_DEVICE inline int32_t AtomicFetchAddI32(int32_t* addr,
                             sycl::memory_scope::device,
                             sycl::access::address_space::global_space>(*addr)
             .fetch_add(val);
+#elif defined(_MSC_VER)
+    static_assert(sizeof(long) == sizeof(int32_t),
+                  "Expected long to be 32 bits.");
+    return static_cast<int32_t>(_InterlockedExchangeAdd(
+            reinterpret_cast<long volatile*>(addr), static_cast<long>(val)));
 #else
     return __atomic_fetch_add(addr, val, __ATOMIC_RELAXED);
 #endif
@@ -313,6 +446,23 @@ OPEN3D_HOST_DEVICE inline void AtomicFetchAddF64(double* addr, double val) {
         double new_v = old_v + val;
         new_u = sycl::bit_cast<uint64_t>(new_v);
     } while (!aref.compare_exchange_weak(old_u, new_u));
+#elif defined(_MSC_VER)
+    uint64_t* uaddr = reinterpret_cast<uint64_t*>(addr);
+    __int64 old_i = _InterlockedCompareExchange64(
+            reinterpret_cast<__int64 volatile*>(uaddr), 0LL, 0LL);
+    for (;;) {
+        double old_v;
+        std::memcpy(&old_v, &old_i, sizeof(double));
+        double new_v = old_v + val;
+        __int64 new_i;
+        std::memcpy(&new_i, &new_v, sizeof(double));
+        __int64 prev = _InterlockedCompareExchange64(
+                reinterpret_cast<__int64 volatile*>(uaddr), new_i, old_i);
+        if (prev == old_i) {
+            break;
+        }
+        old_i = prev;
+    }
 #else
     uint64_t* uaddr = reinterpret_cast<uint64_t*>(addr);
     uint64_t old_u = __atomic_load_n(uaddr, __ATOMIC_RELAXED);
@@ -567,9 +717,9 @@ OPEN3D_HOST_DEVICE inline void FindRootAndParity(const uint32_t* state,
     uint32_t p = 0;
     uint32_t cur = x;
     while (true) {
-        uint32_t s = state[cur];
+        uint32_t s = AtomicLoadU32(&state[cur]);
         uint32_t par = s >> 1;
-        if (HAS_PARITY) {
+        if constexpr (HAS_PARITY) {
             p ^= (s & 1u);
         }
         if (par == cur) {
@@ -624,12 +774,19 @@ inline void SolveSignedUnionFind(const core::Device& device,
                                 : 0u;
                 const uint32_t new_par = HAS_PARITY ? ((pu ^ pv ^ rel) & 1u) : 0u;
                 const uint32_t target = (ru << 1) | new_par;
-                if (!HAS_PARITY) {
-                    AtomicFetchMinU32(&state_ptr[rv], target);
+                if constexpr (!HAS_PARITY) {
+                    const uint32_t prev =
+                            AtomicFetchMinU32(&state_ptr[rv], target);
+                    if (target < prev) {
+                        AtomicSetFlagI32(changed_ptr);
+                    }
                 } else {
-                    AtomicCASU32(&state_ptr[rv], rv << 1, target);
+                    const uint32_t expected = rv << 1;
+                    if (AtomicCASU32(&state_ptr[rv], expected, target) ==
+                        expected) {
+                        AtomicSetFlagI32(changed_ptr);
+                    }
                 }
-                *changed_ptr = 1;
             }
         });
 
@@ -637,7 +794,8 @@ inline void SolveSignedUnionFind(const core::Device& device,
             uint32_t r, p;
             FindRootAndParity<HAS_PARITY>(state_ptr, static_cast<uint32_t>(i),
                                           r, p);
-            state_ptr[i] = (r << 1) | (HAS_PARITY ? (p & 1u) : 0u);
+            AtomicStoreU32(&state_ptr[i],
+                           (r << 1) | (HAS_PARITY ? (p & 1u) : 0u));
         });
 
         if (changed_t.Item<int32_t>() == 0) {
@@ -691,7 +849,9 @@ inline void CompactVerticesImpl(core::Tensor& vertices,
 
     core::ParallelFor(device, num_tris * 3, [=] OPEN3D_DEVICE(int64_t c) {
         const int32_t v = tris_ptr[c];
-        tris_ptr[c] = new_vid_ptr[v];
+        if (v >= 0 && v < num_verts) {
+            tris_ptr[c] = new_vid_ptr[v];
+        }
     });
 
     vertices = vertices.IndexGet({gather_indices});
@@ -737,7 +897,7 @@ inline void RemoveDuplicatedTrianglesImpl(const core::Tensor& vertices,
             const double cx = e1y * e2z - e1z * e2y;
             const double cy = e1z * e2x - e1x * e2z;
             const double cz = e1x * e2y - e1y * e2x;
-            const double area = 0.5 * sqrt(cx * cx + cy * cy + cz * cz);
+            const double area = 0.5 * DevSqrt(cx * cx + cy * cy + cz * cz);
             if (area <= area_eps) {
                 bad = true;
             }
@@ -992,7 +1152,7 @@ inline void RemoveSmallConnectedComponentsImpl(const core::Tensor& vertices,
             const double cx = e1y * e2z - e1z * e2y;
             const double cy = e1z * e2x - e1x * e2z;
             const double cz = e1x * e2y - e1y * e2x;
-            const double area = 0.5 * sqrt(cx * cx + cy * cy + cz * cz);
+            const double area = 0.5 * DevSqrt(cx * cx + cy * cy + cz * cz);
             if (cid == cur_cid) {
                 acc_area += area;
                 acc_faces += 1;
@@ -1021,7 +1181,7 @@ inline void RemoveSmallConnectedComponentsImpl(const core::Tensor& vertices,
         if (ca_ptr[cid] >= min_area &&
             static_cast<int64_t>(cf_ptr[cid]) >= min_faces) {
             kc_ptr[cid] = 1;
-            *any_ptr = 1;
+            AtomicSetFlagI32(any_ptr);
         }
     });
 
@@ -1071,9 +1231,23 @@ inline void OrientTrianglesImpl(const core::Tensor& vertices,
     int32_t* tris_ptr = tris_i32.GetDataPtr<int32_t>();
     const double* verts_ptr = verts_f64.GetDataPtr<double>();
 
-    const bool has_ref = ref_face_normals.NumElements() == num_tris * 3;
+    const bool has_ref = ref_face_normals.NumElements() > 0;
+    if (has_ref) {
+        if (ref_face_normals.GetDevice() != device) {
+            utility::LogError(
+                    "OrientTriangles: ref_face_normals device ({}) does not "
+                    "match mesh device ({}).",
+                    ref_face_normals.GetDevice().ToString(), device.ToString());
+        }
+        if (ref_face_normals.GetShape() != core::SizeVector{num_tris, 3}) {
+            utility::LogError(
+                    "OrientTriangles: ref_face_normals must have shape {{{}, "
+                    "3}}, got {}.",
+                    num_tris, ref_face_normals.GetShape().ToString());
+        }
+    }
     core::Tensor ref_f64 =
-            has_ref ? ref_face_normals.To(device, core::Float64).Contiguous()
+            has_ref ? ref_face_normals.To(core::Float64).Contiguous()
                     : core::Tensor({0}, core::Float64, device);
     const double* ref_ptr = has_ref ? ref_f64.GetDataPtr<double>() : nullptr;
 
@@ -1276,7 +1450,7 @@ OPEN3D_HOST_DEVICE inline bool SolveQuadric3x3(const Quadric3d& Q,
     const double c02 = a01 * a12 - a02 * a11;
     const double det = a00 * c00 + a01 * c01 + a02 * c02;
 
-    if (fabs(det) > 1e-18) {
+    if (DevFabs(det) > 1e-18) {
         const double inv = 1.0 / det;
         const double c11 = a00 * a22 - a02 * a02;
         const double c12 = a01 * a02 - a00 * a12;
@@ -1378,7 +1552,7 @@ inline std::pair<core::Tensor, core::Tensor> SimplifyQuadricDecimationImpl(
         double nx = e1y * e2z - e1z * e2y;
         double ny = e1z * e2x - e1x * e2z;
         double nz = e1x * e2y - e1y * e2x;
-        const double norm = sqrt(nx * nx + ny * ny + nz * nz);
+        const double norm = DevSqrt(nx * nx + ny * ny + nz * nz);
         if (norm <= 1e-18) return;
         const double area = 0.5 * norm;
         const double inv = 1.0 / norm;
@@ -1412,8 +1586,8 @@ inline std::pair<core::Tensor, core::Tensor> SimplifyQuadricDecimationImpl(
                               if (e - s != 1) return;
                               const int32_t u = ep_ptr[2 * eid];
                               const int32_t v = ep_ptr[2 * eid + 1];
-                              bnd_ptr[u] = 1;
-                              bnd_ptr[v] = 1;
+                              AtomicSetFlagI32(&bnd_ptr[u]);
+                              AtomicSetFlagI32(&bnd_ptr[v]);
                               const int32_t f = val_ptr[s] / 3;
                               const int32_t i0 = tris_ptr[3 * f];
                               const int32_t i1 = tris_ptr[3 * f + 1];
@@ -1436,7 +1610,7 @@ inline std::pair<core::Tensor, core::Tensor> SimplifyQuadricDecimationImpl(
                               double bny = ez * fnx - ex * fnz;
                               double bnz = ex * fny - ey * fnx;
                               const double bn =
-                                      sqrt(bnx * bnx + bny * bny + bnz * bnz);
+                                      DevSqrt(bnx * bnx + bny * bny + bnz * bnz);
                               if (bn <= 1e-18) return;
                               bnx /= bn;
                               bny /= bn;
@@ -1617,7 +1791,7 @@ inline std::pair<core::Tensor, core::Tensor> SimplifyQuadricDecimationImpl(
                     const double ony = oe1z * oe2x - oe1x * oe2z;
                     const double onz = oe1x * oe2y - oe1y * oe2x;
                     const double onorm =
-                            sqrt(onx * onx + ony * ony + onz * onz);
+                            DevSqrt(onx * onx + ony * ony + onz * onz);
 
                     const double* na = (a == vert) ? p_opt : oa;
                     const double* nb = (b_v == vert) ? p_opt : ob;
@@ -1630,7 +1804,7 @@ inline std::pair<core::Tensor, core::Tensor> SimplifyQuadricDecimationImpl(
                     const double nny = ne1z * ne2x - ne1x * ne2z;
                     const double nnz = ne1x * ne2y - ne1y * ne2x;
                     const double nnorm =
-                            sqrt(nnx * nnx + nny * nny + nnz * nnz);
+                            DevSqrt(nnx * nnx + nny * nny + nnz * nnz);
                     if (nnorm <= 1e-18) return;
                     if (onorm > 1e-18) {
                         const double dot = (onx * nnx + ony * nny + onz * nnz) /
@@ -1874,7 +2048,7 @@ inline int ComputeChartsImpl(const core::Tensor& vertices,
         double nx = e1y * e2z - e1z * e2y;
         double ny = e1z * e2x - e1x * e2z;
         double nz = e1x * e2y - e1y * e2x;
-        const double norm = sqrt(nx * nx + ny * ny + nz * nz);
+        const double norm = DevSqrt(nx * nx + ny * ny + nz * nz);
         if (norm > 1e-18) {
             nx /= norm;
             ny /= norm;
@@ -1892,9 +2066,9 @@ inline int ComputeChartsImpl(const core::Tensor& vertices,
         cn_ptr[3 * f + 2] = nz;
         fa_ptr[f] = 0.5 * norm;
         ca_ptr[f] = 0.5 * norm;
-        cp_ptr[f] = sqrt(e1x * e1x + e1y * e1y + e1z * e1z) +
-                    sqrt(e2x * e2x + e2y * e2y + e2z * e2z) +
-                    sqrt(e3x * e3x + e3y * e3y + e3z * e3z);
+        cp_ptr[f] = DevSqrt(e1x * e1x + e1y * e1y + e1z * e1z) +
+                    DevSqrt(e2x * e2x + e2y * e2y + e2z * e2z) +
+                    DevSqrt(e3x * e3x + e3y * e3y + e3z * e3z);
     });
 
     EdgeCSR csr = BuildEdgeCSR(device, tris_ptr, num_tris);
@@ -1925,7 +2099,7 @@ inline int ComputeChartsImpl(const core::Tensor& vertices,
         const double* pv = verts_ptr + 3 * ep_ptr[2 * eid + 1];
         const double dx = pv[0] - pu[0], dy = pv[1] - pu[1],
                      dz = pv[2] - pu[2];
-        elen_ptr[eid] = sqrt(dx * dx + dy * dy + dz * dz);
+        elen_ptr[eid] = DevSqrt(dx * dx + dy * dy + dz * dz);
     });
 
     core::Tensor chart_best({num_tris}, core::UInt64, device);
@@ -2016,7 +2190,7 @@ inline int ComputeChartsImpl(const core::Tensor& vertices,
             double mx = a0 * cn_ptr[3 * c0] + a1 * cn_ptr[3 * c1];
             double my = a0 * cn_ptr[3 * c0 + 1] + a1 * cn_ptr[3 * c1 + 1];
             double mz = a0 * cn_ptr[3 * c0 + 2] + a1 * cn_ptr[3 * c1 + 2];
-            const double mn = sqrt(mx * mx + my * my + mz * mz);
+            const double mn = DevSqrt(mx * mx + my * my + mz * mz);
             if (mn <= 1e-18) return;
             mx /= mn;
             my /= mn;
@@ -2030,8 +2204,8 @@ inline int ComputeChartsImpl(const core::Tensor& vertices,
                     cn_ptr[3 * c1] * mx + cn_ptr[3 * c1 + 1] * my +
                             cn_ptr[3 * c1 + 2] * mz,
                     -1.0, 1.0);
-            const double th =
-                    DevMax(cc_ptr[c0] + acos(dot0), cc_ptr[c1] + acos(dot1));
+            const double th = DevMax(cc_ptr[c0] + DevAcos(dot0),
+                                     cc_ptr[c1] + DevAcos(dot1));
             if (th > threshold_cone_half_angle_rad) return;
 
             const double a_sum = a0 + a1;
@@ -2095,7 +2269,7 @@ inline int ComputeChartsImpl(const core::Tensor& vertices,
             const double nx = cn_ptr[3 * c];
             const double ny = cn_ptr[3 * c + 1];
             const double nz = cn_ptr[3 * c + 2];
-            const double n = sqrt(nx * nx + ny * ny + nz * nz);
+            const double n = DevSqrt(nx * nx + ny * ny + nz * nz);
             if (n > 1e-18) {
                 cn_ptr[3 * c] = nx / n;
                 cn_ptr[3 * c + 1] = ny / n;
@@ -2109,7 +2283,7 @@ inline int ComputeChartsImpl(const core::Tensor& vertices,
                             cn_ptr[3 * c + 1] * fn_ptr[3 * f + 1] +
                             cn_ptr[3 * c + 2] * fn_ptr[3 * f + 2],
                     -1.0, 1.0);
-            const float ang = static_cast<float>(acos(d));
+            const float ang = static_cast<float>(DevAcos(d));
             AtomicFetchMinU32(&cc_u32_ptr[c], ~FloatToOrderedU32(ang));
         });
         core::ParallelFor(device, num_tris, [=] OPEN3D_DEVICE(int64_t c) {
@@ -2196,7 +2370,7 @@ inline void ComputeVertexNormalsCreaseImpl(
         double nx = e1y * e2z - e1z * e2y;
         double ny = e1z * e2x - e1x * e2z;
         double nz = e1x * e2y - e1y * e2x;
-        const double norm = sqrt(nx * nx + ny * ny + nz * nz);
+        const double norm = DevSqrt(nx * nx + ny * ny + nz * nz);
         if (norm > 1e-18) {
             nx /= norm;
             ny /= norm;
@@ -2309,13 +2483,13 @@ inline void ComputeVertexNormalsCreaseImpl(
                      e1z = pnext[2] - pk[2];
         const double e2x = pprev[0] - pk[0], e2y = pprev[1] - pk[1],
                      e2z = pprev[2] - pk[2];
-        const double l1 = sqrt(e1x * e1x + e1y * e1y + e1z * e1z);
-        const double l2 = sqrt(e2x * e2x + e2y * e2y + e2z * e2z);
+        const double l1 = DevSqrt(e1x * e1x + e1y * e1y + e1z * e1z);
+        const double l2 = DevSqrt(e2x * e2x + e2y * e2y + e2z * e2z);
         if (l1 <= 1e-18 || l2 <= 1e-18) return;
         const double dot =
                 DevClamp((e1x * e2x + e1y * e2y + e1z * e2z) / (l1 * l2), -1.0,
                          1.0);
-        const double angle = acos(dot);
+        const double angle = DevAcos(dot);
         const int32_t vid = new_tris_ptr[c];
         AtomicFetchAddF64(&vn_ptr[3 * vid], angle * fn_ptr[3 * f]);
         AtomicFetchAddF64(&vn_ptr[3 * vid + 1], angle * fn_ptr[3 * f + 1]);

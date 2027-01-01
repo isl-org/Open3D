@@ -785,6 +785,28 @@ TriangleMesh TriangleMesh::SimplifyQuadricDecimation(
         double lambda_edge_length,
         double lambda_skinny,
         int max_passes) const {
+    if (maximum_error < 0.0 || std::isnan(maximum_error)) {
+        utility::LogError(
+                "maximum_error must be non-negative, got {}.", maximum_error);
+    }
+    if (boundary_weight < 0.0 || !std::isfinite(boundary_weight)) {
+        utility::LogError(
+                "boundary_weight must be finite and non-negative, got {}.",
+                boundary_weight);
+    }
+    if (lambda_edge_length < 0.0 || !std::isfinite(lambda_edge_length)) {
+        utility::LogError(
+                "lambda_edge_length must be finite and non-negative, got {}.",
+                lambda_edge_length);
+    }
+    if (lambda_skinny < 0.0 || !std::isfinite(lambda_skinny)) {
+        utility::LogError(
+                "lambda_skinny must be finite and non-negative, got {}.",
+                lambda_skinny);
+    }
+    if (max_passes <= 0) {
+        utility::LogError("max_passes must be positive, got {}.", max_passes);
+    }
     if (!HasVertexPositions() || !HasTriangleIndices() ||
         GetVertexPositions().GetLength() == 0 ||
         GetTriangleIndices().GetLength() == 0) {
@@ -1666,11 +1688,27 @@ TriangleMesh &TriangleMesh::RemoveSmallConnectedComponents(
 
 TriangleMesh &TriangleMesh::OrientTriangles(
         const core::Tensor &ref_face_normals) {
-    if (!HasVertexPositions() || !HasTriangleIndices() ||
-        GetTriangleIndices().GetLength() == 0) {
+    const int64_t num_tris = HasTriangleIndices()
+                                     ? GetTriangleIndices().GetLength()
+                                     : 0;
+    const core::Device device = GetDevice();
+    if (ref_face_normals.NumElements() > 0) {
+        if (ref_face_normals.GetDevice() != device) {
+            utility::LogError(
+                    "OrientTriangles: ref_face_normals device ({}) does not "
+                    "match mesh device ({}).",
+                    ref_face_normals.GetDevice().ToString(), device.ToString());
+        }
+        if (ref_face_normals.GetShape() != core::SizeVector{num_tris, 3}) {
+            utility::LogError(
+                    "OrientTriangles: ref_face_normals must have shape {{{}, "
+                    "3}}, got {}.",
+                    num_tris, ref_face_normals.GetShape().ToString());
+        }
+    }
+    if (!HasVertexPositions() || !HasTriangleIndices() || num_tris == 0) {
         return *this;
     }
-    const core::Device device = GetDevice();
     core::Tensor verts = GetVertexPositions().Contiguous();
     core::Tensor tris = GetTriangleIndices().Contiguous();
 

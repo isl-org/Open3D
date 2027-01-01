@@ -9,6 +9,11 @@
 
 #include <cstdint>
 #include <cstring>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#pragma intrinsic(_InterlockedCompareExchange)
+#pragma intrinsic(_InterlockedCompareExchange64)
+#endif
 
 #include "open3d/core/Dispatch.h"
 #include "open3d/core/Indexer.h"
@@ -73,8 +78,27 @@ void LaunchIndexReductionKernel(int64_t dim,
 
 template <typename scalar_t>
 static void CPUAtomicSumKernel(const void* src, void* dst) {
+    static_assert(sizeof(scalar_t) == 4 || sizeof(scalar_t) == 8,
+                  "CPUAtomicSumKernel supports only 4- and 8-byte scalars.");
     const scalar_t val = *static_cast<const scalar_t*>(src);
     if constexpr (sizeof(scalar_t) == 4) {
+#if defined(_MSC_VER)
+        static_assert(sizeof(long) == 4, "Expected long to be 32 bits.");
+        long volatile* dst_l = static_cast<long volatile*>(dst);
+        long old_l = _InterlockedCompareExchange(dst_l, 0L, 0L);
+        for (;;) {
+            scalar_t old_v;
+            std::memcpy(&old_v, &old_l, sizeof(scalar_t));
+            scalar_t new_v = old_v + val;
+            long new_l;
+            std::memcpy(&new_l, &new_v, sizeof(scalar_t));
+            long prev = _InterlockedCompareExchange(dst_l, new_l, old_l);
+            if (prev == old_l) {
+                break;
+            }
+            old_l = prev;
+        }
+#else
         uint32_t* dst_u = static_cast<uint32_t*>(dst);
         uint32_t old_u = __atomic_load_n(dst_u, __ATOMIC_RELAXED);
         uint32_t new_u;
@@ -86,7 +110,24 @@ static void CPUAtomicSumKernel(const void* src, void* dst) {
         } while (!__atomic_compare_exchange_n(dst_u, &old_u, new_u, true,
                                               __ATOMIC_RELAXED,
                                               __ATOMIC_RELAXED));
+#endif
     } else {
+#if defined(_MSC_VER)
+        __int64 volatile* dst_l = static_cast<__int64 volatile*>(dst);
+        __int64 old_l = _InterlockedCompareExchange64(dst_l, 0LL, 0LL);
+        for (;;) {
+            scalar_t old_v;
+            std::memcpy(&old_v, &old_l, sizeof(scalar_t));
+            scalar_t new_v = old_v + val;
+            __int64 new_l;
+            std::memcpy(&new_l, &new_v, sizeof(scalar_t));
+            __int64 prev = _InterlockedCompareExchange64(dst_l, new_l, old_l);
+            if (prev == old_l) {
+                break;
+            }
+            old_l = prev;
+        }
+#else
         uint64_t* dst_u = static_cast<uint64_t*>(dst);
         uint64_t old_u = __atomic_load_n(dst_u, __ATOMIC_RELAXED);
         uint64_t new_u;
@@ -98,6 +139,7 @@ static void CPUAtomicSumKernel(const void* src, void* dst) {
         } while (!__atomic_compare_exchange_n(dst_u, &old_u, new_u, true,
                                               __ATOMIC_RELAXED,
                                               __ATOMIC_RELAXED));
+#endif
     }
 }
 

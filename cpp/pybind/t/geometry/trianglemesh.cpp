@@ -200,7 +200,9 @@ void pybind_trianglemesh_definitions(py::module& m) {
                       "before rendering. When crease_angle_deg is in (0, 180), "
                       "splits vertices along sharp creases and computes "
                       "interior-angle-weighted normals (Thurmer & Wuthrich, "
-                      "J. Graphics Tools 1998; Hoppe et al., SIGGRAPH 1994).",
+                      "J. Graphics Tools 1998; Hoppe et al., SIGGRAPH 1994). "
+                      "Values <= 0.0 or >= 180.0 use the unsplit smooth "
+                      "vertex-normal path.",
                       "normalized"_a = true, "crease_angle_deg"_a = 180.0);
 
     triangle_mesh.def(
@@ -665,7 +667,16 @@ Args:
     preserve_volume (bool): Unused; retained for API compatibility.
 
 Returns:
-    Simplified TriangleMesh.)");
+    Simplified TriangleMesh.
+
+Example:
+    This shows how to simplify the Stanford Bunny mesh::
+
+        bunny = o3d.data.BunnyMesh()
+        mesh = o3d.t.geometry.TriangleMesh.from_legacy(o3d.io.read_triangle_mesh(bunny.path))
+        simplified = mesh.simplify_quadric_decimation(0.99)
+        o3d.visualization.draw([{'name': 'bunny', 'geometry': simplified}])
+)");
 
     triangle_mesh.def(
             "simplify_quadric_decimation",
@@ -678,6 +689,14 @@ Returns:
             py::call_guard<py::gil_scoped_release>(),
             R"(Function to simplify mesh using parallel non-manifold Quadric Error Metric Decimation with link-condition and edge/sliver regularization
 (Garland & Heckbert, SIGGRAPH 1997; Dey et al., Publ. Inst. Math. 1999; Lo, Comput. Struct. 1989; Xiang et al., arXiv:2512.14692, 2025).
+
+Args:
+    target_number_of_triangles (int): Target face count after decimation.
+    maximum_error (float): Maximum allowed collapse error (>= 0).
+    boundary_weight (float): Weight for boundary-edge preservation (>= 0).
+    lambda_edge_length (float): Regularization weight on squared edge length (>= 0).
+    lambda_skinny (float): Regularization weight penalizing sliver triangles (>= 0).
+    max_passes (int): Maximum parallel contraction passes (> 0).
 
 Returns:
     Simplified TriangleMesh.)");
@@ -1140,12 +1159,33 @@ Returns:
             "remove_duplicated_triangles",
             &TriangleMesh::RemoveDuplicatedTriangles, "area_eps"_a = 1e-14,
             py::call_guard<py::gil_scoped_release>(),
-            R"(Removes duplicated and degenerate triangles in-place (Steele et al., OOPSLA 2014; Blelloch, 1990; Merrill & Grimshaw, 2010).)");
+            R"(Removes duplicated and degenerate triangles in-place (Steele et al., OOPSLA 2014; Blelloch, 1990; Merrill & Grimshaw, 2010).
+
+Args:
+    area_eps (float): Triangles with area <= area_eps are treated as degenerate and removed.
+
+Returns:
+    TriangleMesh: Reference to self.
+
+Example::
+
+    mesh = o3d.t.geometry.TriangleMesh.create_box()
+    mesh.remove_duplicated_triangles()
+)");
 
     triangle_mesh.def(
             "repair_non_manifold_edges", &TriangleMesh::RepairNonManifoldEdges,
             py::call_guard<py::gil_scoped_release>(),
-            R"(Non-destructively splits non-manifold edges into manifold sheets in-place (Shiloach & Vishkin, J. Algorithms 1982; Jayanti & Tarjan, PODC 2016; Xiang et al., arXiv:2512.14692, 2025).)");
+            R"(Non-destructively splits non-manifold edges into manifold sheets in-place (Shiloach & Vishkin, J. Algorithms 1982; Jayanti & Tarjan, PODC 2016; Xiang et al., arXiv:2512.14692, 2025).
+
+Returns:
+    TriangleMesh: Reference to self.
+
+Example::
+
+    mesh = o3d.t.geometry.TriangleMesh.create_box()
+    mesh.repair_non_manifold_edges()
+)");
 
     triangle_mesh.def(
             "remove_small_connected_components",
@@ -1153,7 +1193,21 @@ Returns:
             "min_area"_a = 1e-5, "min_faces"_a = 0,
             "remove_unreferenced"_a = true,
             py::call_guard<py::gil_scoped_release>(),
-            R"(Removes small connected components in-place, keeping the largest component if all fall below threshold (Shiloach & Vishkin, J. Algorithms 1982).)");
+            R"(Removes small connected components in-place, keeping the largest component if all fall below threshold (Shiloach & Vishkin, J. Algorithms 1982).
+
+Args:
+    min_area (float): Minimum surface area required to keep a component.
+    min_faces (int): Minimum face count required to keep a component.
+    remove_unreferenced (bool): If True, compacts away unreferenced vertices.
+
+Returns:
+    TriangleMesh: Reference to self.
+
+Example::
+
+    mesh = o3d.t.geometry.TriangleMesh.create_box()
+    mesh.remove_small_connected_components(min_area=1e-4, min_faces=4)
+)");
 
     triangle_mesh.def(
             "orient_triangles",
@@ -1166,7 +1220,20 @@ Returns:
             },
             "ref_face_normals"_a = py::none(),
             py::call_guard<py::gil_scoped_release>(),
-            R"(Unifies triangle winding orientations consistently across components in-place (Shiloach & Vishkin, 1982; Xiang et al., arXiv:2512.14692, 2025).)");
+            R"(Unifies triangle winding orientations consistently across components in-place (Shiloach & Vishkin, 1982; Xiang et al., arXiv:2512.14692, 2025).
+
+Args:
+    ref_face_normals (Optional[open3d.core.Tensor]): Optional float tensor of
+        shape (num_tris, 3) on the same device as the mesh to orient open shells.
+
+Returns:
+    TriangleMesh: Reference to self.
+
+Example::
+
+    mesh = o3d.t.geometry.TriangleMesh.create_box()
+    mesh.orient_triangles()
+)");
 
     triangle_mesh.def(
             "compute_charts", &TriangleMesh::ComputeCharts,
@@ -1175,7 +1242,24 @@ Returns:
             "smooth_strength"_a = 1.0, "area_penalty_weight"_a = 1e-3,
             "perimeter_area_ratio_weight"_a = 1e-4,
             py::call_guard<py::gil_scoped_release>(),
-            R"(Partitions faces into normal-cone charts and stores 'chart_ids' triangle attribute (Garland et al., I3D 2001; Sander et al., SGP 2003; Xiang et al., arXiv:2512.14692, 2025).)");
+            R"(Partitions faces into normal-cone charts and stores 'chart_ids' triangle attribute (Garland et al., I3D 2001; Sander et al., SGP 2003; Xiang et al., arXiv:2512.14692, 2025).
+
+Args:
+    threshold_cone_half_angle_rad (float): Maximum normal-cone half-angle (radians).
+    refine_iterations (int): Currently ignored; retained for API compatibility.
+    global_iterations (int): Currently ignored; retained for API compatibility.
+    smooth_strength (float): Currently ignored; retained for API compatibility.
+    area_penalty_weight (float): Weight penalizing large chart area.
+    perimeter_area_ratio_weight (float): Weight penalizing high perimeter/area ratio.
+
+Returns:
+    int: Number of charts created.
+
+Example::
+
+    mesh = o3d.t.geometry.TriangleMesh.create_box()
+    num_charts = mesh.compute_charts()
+)");
 
     triangle_mesh.def(
             "compute_triangle_areas", &TriangleMesh::ComputeTriangleAreas,

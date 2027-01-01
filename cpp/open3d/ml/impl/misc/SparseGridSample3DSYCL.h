@@ -43,9 +43,26 @@ inline void SparseGridSample3DKernelSYCL(
         const float qy = query_points[idx * 3 + 1];
         const float qz = query_points[idx * 3 + 2];
 
+        T* out_row = out + idx * num_channels;
+        // Largest float strictly below INT32_MAX - 1 so x0 + 1 cannot overflow.
+        constexpr float kMaxCoord = 2147483520.0f;
+        constexpr float kMinCoord = -2147483648.0f;
+        if (!sycl::isfinite(qx) || !sycl::isfinite(qy) || !sycl::isfinite(qz)) {
+            for (int64_t c = 0; c < num_channels; ++c) {
+                out_row[c] = static_cast<T>(0.0f);
+            }
+            return;
+        }
         const float x0_f = sycl::floor(qx);
         const float y0_f = sycl::floor(qy);
         const float z0_f = sycl::floor(qz);
+        if (x0_f < kMinCoord || x0_f > kMaxCoord || y0_f < kMinCoord ||
+            y0_f > kMaxCoord || z0_f < kMinCoord || z0_f > kMaxCoord) {
+            for (int64_t c = 0; c < num_channels; ++c) {
+                out_row[c] = static_cast<T>(0.0f);
+            }
+            return;
+        }
         const int32_t x0 = static_cast<int32_t>(x0_f);
         const int32_t y0 = static_cast<int32_t>(y0_f);
         const int32_t z0 = static_cast<int32_t>(z0_f);
@@ -80,7 +97,6 @@ inline void SparseGridSample3DKernelSYCL(
             }
         }
 
-        T* out_row = out + idx * num_channels;
         if (w_sum <= 0.0f) {
             for (int64_t c = 0; c < num_channels; ++c) {
                 out_row[c] = static_cast<T>(0.0f);

@@ -8,6 +8,7 @@
 #include <torch/script.h>
 
 #include <cstdint>
+#include <limits>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
@@ -127,16 +128,21 @@ BuildSubmanifoldNeighbors3D(torch::Tensor coords,
                 "kernel_size must have 3 elements [kD, kH, kW].");
     TORCH_CHECK(dilation.size() == 3,
                 "dilation must have 3 elements [dD, dH, dW].");
+    for (int i = 0; i < 3; ++i) {
+        TORCH_CHECK(kernel_size[i] > 0 && kernel_size[i] <= 255,
+                    "kernel_size entries must be in [1, 255].");
+        TORCH_CHECK(dilation[i] > 0 &&
+                            dilation[i] <= std::numeric_limits<int>::max(),
+                    "dilation entries must be in [1, INT_MAX].");
+    }
+    TORCH_CHECK(kernel_size[0] * kernel_size[1] * kernel_size[2] <= 255,
+                "kernel_size entries must be positive with product <= 255.");
     const int kd = static_cast<int>(kernel_size[0]);
     const int kh = static_cast<int>(kernel_size[1]);
     const int kw = static_cast<int>(kernel_size[2]);
     const int dd = static_cast<int>(dilation[0]);
     const int dh = static_cast<int>(dilation[1]);
     const int dw = static_cast<int>(dilation[2]);
-    TORCH_CHECK(kd > 0 && kh > 0 && kw > 0 && kd * kh * kw <= 255,
-                "kernel_size entries must be positive with product <= 255.");
-    TORCH_CHECK(dd > 0 && dh > 0 && dw > 0,
-                "dilation entries must be positive.");
 
     coords = coords.contiguous();
     if (coords.is_xpu()) {

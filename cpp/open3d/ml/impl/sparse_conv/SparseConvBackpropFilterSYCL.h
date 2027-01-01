@@ -45,6 +45,8 @@ void SparseConvBackpropFilterSYCL(sycl::queue& queue,
                                   const TFeat* out_features_gradient,
                                   bool normalize,
                                   bool allow_tf32) {
+    static_assert(std::is_same_v<TFeat, TOut>,
+                  "SparseConvBackpropFilterSYCL requires TFeat == TOut.");
     const bool get_temp_size = !temp;
 
     if (get_temp_size) {
@@ -93,10 +95,16 @@ void SparseConvBackpropFilterSYCL(sycl::queue& queue,
 
     size_t num_cols_per_run =
             std::min(mem_columns.second / bytes_per_column, size_t(num_out));
+    if (num_cols_per_run >= 8) {
+        num_cols_per_run &= ~size_t(7);
+    }
+    if (num_out > 0 && num_cols_per_run == 0) {
+        throw std::runtime_error(
+                "temp buffer too small to fit even one output column.");
+    }
 
     TFeat* columns = (TFeat*)mem_columns.first;
 
-    size_t num_runs = DivUp(num_out, num_cols_per_run);
     // Every chunk's GEMM accumulates (beta=1) into the SAME filter_backprop
     // buffer, so chunk N+1's GEMM must depend on chunk N's GEMM completion
     // event (GemmColumnMajorSYCL returns a completion event without blocking —
@@ -104,11 +112,15 @@ void SparseConvBackpropFilterSYCL(sycl::queue& queue,
     // the same `columns` scratch buffer that the previous GEMM was still
     // reading.
     sycl::event prev_gemm_event;
-    for (size_t run_i = 0; run_i < num_runs; ++run_i) {
-        const TIndex begin_idx = TIndex(run_i * num_cols_per_run);
-        const TIndex end_idx = TIndex(
-                std::min(size_t(num_out), (run_i + 1) * num_cols_per_run));
-        const size_t num_cols_this_run = end_idx - begin_idx;
+    size_t begin = 0;
+    while (begin < size_t(num_out)) {
+        const size_t remaining = size_t(num_out) - begin;
+        size_t num_cols_this_run = std::min(num_cols_per_run, remaining);
+        if (num_cols_this_run > 8 && (num_cols_this_run & 7) != 0) {
+            num_cols_this_run &= ~size_t(7);
+        }
+        const TIndex begin_idx = TIndex(begin);
+        const TIndex end_idx = TIndex(begin + num_cols_this_run);
 
         sycl::event fill_column_event = FillColumnSYCL<TFeat, TIndex,
                                                        TKernelIndex>(
@@ -116,7 +128,7 @@ void SparseConvBackpropFilterSYCL(sycl::queue& queue,
                 num_inp, inp_features, inp_importance, neighbors_index_size,
                 neighbors_index, neighbors_kernel_index, neighbors_importance,
                 neighbors_row_splits, num_kernel_elements, normalize,
-                run_i == 0
+                begin == 0
                         ? std::vector<sycl::event>{filter_backprop_fill_event}
                         : std::vector<sycl::event>{prev_gemm_event});
 
@@ -126,8 +138,7 @@ void SparseConvBackpropFilterSYCL(sycl::queue& queue,
         const int k = static_cast<int>(num_cols_this_run);
         const int n = num_kernel_elements * in_channels;
         const float alpha = 1;
-        const TFeat* const A =
-                out_features_gradient + run_i * num_cols_per_run * out_channels;
+        const TFeat* const A = out_features_gradient + begin * out_channels;
         const int lda = m;
         const TFeat* const B = columns;
         const int ldb = n;
@@ -143,6 +154,7 @@ void SparseConvBackpropFilterSYCL(sycl::queue& queue,
                                     cutlass::layout::RowMajor, TFeat>(
                         queue, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc,
                         allow_tf32, {fill_column_event});
+        begin += num_cols_this_run;
     }
 }
 

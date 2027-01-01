@@ -2819,5 +2819,42 @@ TEST(TriangleMesh, CreateMeshCoordinateFrame) {
     ExpectEQ(center_frame->GetCenter(), z_center);
 }
 
+TEST(TriangleMesh, RepairNonManifoldEdgesSkipsDegenerate) {
+    geometry::TriangleMesh mesh;
+    mesh.vertices_ = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}};
+    // Edge (0, 1) is shared by 3 valid faces, plus one degenerate triangle.
+    mesh.triangles_ = {{0, 1, 2}, {1, 0, 3}, {0, 1, 4}, {0, 0, 1}};
+    mesh.vertex_colors_ = std::vector<Eigen::Vector3d>(5, {1, 1, 1});
+    mesh.RepairNonManifoldEdges();
+    EXPECT_EQ(mesh.triangles_.size(), 4u);
+    EXPECT_EQ(mesh.vertex_colors_.size(), mesh.vertices_.size());
+    EXPECT_TRUE(mesh.GetNonManifoldEdges().empty());
+}
+
+TEST(TriangleMesh, SimplifyQuadricDecimationLegacyVsRegularized) {
+    auto sphere = geometry::TriangleMesh::CreateSphere(0.01, 10);
+    const size_t orig_tris = sphere->triangles_.size();
+    const int target_tris = static_cast<int>(orig_tris / 2);
+
+    auto legacy_res = sphere->SimplifyQuadricDecimation(
+            target_tris, std::numeric_limits<double>::infinity(), 1.0, 0.0,
+            0.0);
+    EXPECT_LE(legacy_res->triangles_.size(), orig_tris);
+    EXPECT_GT(legacy_res->triangles_.size(), 0u);
+
+    auto reg_res = sphere->SimplifyQuadricDecimation(
+            target_tris, std::numeric_limits<double>::infinity(), 1.0, 1e-2,
+            1e-3);
+    EXPECT_LE(reg_res->triangles_.size(), orig_tris);
+    EXPECT_GT(reg_res->triangles_.size(), 0u);
+    for (const auto& v : reg_res->vertices_) {
+        EXPECT_TRUE(v.allFinite());
+    }
+    for (const auto& t : reg_res->triangles_) {
+        EXPECT_GE(t.minCoeff(), 0);
+        EXPECT_LT(t.maxCoeff(), static_cast<int>(reg_res->vertices_.size()));
+    }
+}
+
 }  // namespace tests
 }  // namespace open3d

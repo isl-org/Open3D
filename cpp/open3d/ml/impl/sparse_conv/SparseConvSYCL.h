@@ -51,6 +51,8 @@ void SparseConvComputeFeaturesSYCL(sycl::queue& queue,
                                    const int64_t* neighbors_row_splits,
                                    bool normalize,
                                    bool allow_tf32) {
+    static_assert(std::is_same_v<TFeat, TOut>,
+                  "SparseConvComputeFeaturesSYCL requires TFeat == TOut.");
     const bool get_temp_size = !temp;
 
     if (get_temp_size) {
@@ -105,6 +107,10 @@ void SparseConvComputeFeaturesSYCL(sycl::queue& queue,
     if (num_cols_per_run >= 8) {
         num_cols_per_run &= ~size_t(7);
     }
+    if (num_out > 0 && num_cols_per_run == 0) {
+        throw std::runtime_error(
+                "temp buffer too small to fit even one output column.");
+    }
 
     TFeat* columns = (TFeat*)mem_columns.first;
 
@@ -117,7 +123,6 @@ void SparseConvComputeFeaturesSYCL(sycl::queue& queue,
     // depend on the previous chunk's GEMM event.
     sycl::event prev_gemm_event;
     size_t begin = 0;
-    size_t run_i = 0;
     while (begin < size_t(num_out)) {
         const size_t remaining = size_t(num_out) - begin;
         size_t num_cols_this_run = std::min(num_cols_per_run, remaining);
@@ -133,7 +138,7 @@ void SparseConvComputeFeaturesSYCL(sycl::queue& queue,
                 num_inp, inp_features, inp_importance, neighbors_index_size,
                 neighbors_index, neighbors_kernel_index, neighbors_importance,
                 neighbors_row_splits, num_kernel_elements, normalize,
-                run_i == 0 ? std::vector<sycl::event>{out_features_fill_event}
+                begin == 0 ? std::vector<sycl::event>{out_features_fill_event}
                            : std::vector<sycl::event>{prev_gemm_event});
 
         // C(MxN) = A(MxK) * B(KxN); A=filter, B=columns, C=out_features.
@@ -155,7 +160,6 @@ void SparseConvComputeFeaturesSYCL(sycl::queue& queue,
                         queue, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc,
                         allow_tf32, {fill_column_event});
         begin += num_cols_this_run;
-        ++run_i;
     }
 }
 

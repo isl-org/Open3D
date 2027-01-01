@@ -34,10 +34,10 @@ torch::Tensor SparseGridSample3DSYCL(const torch::Tensor& feats,
         return out;
     }
 
-    sycl::queue& queue = c10::xpu::getCurrentXPUStream().queue();
-    const core::Device o3d_device(
-            core::Device::DeviceType::SYCL,
-            device.has_index() ? static_cast<int>(device.index()) : 0);
+    const int dev_idx =
+            device.has_index() ? static_cast<int>(device.index()) : 0;
+    sycl::queue& queue = c10::xpu::getCurrentXPUStream(dev_idx).queue();
+    const core::Device o3d_device(core::Device::DeviceType::SYCL, dev_idx);
     core::sy::SYCLScopedQueue scoped_queue(o3d_device, queue);
 
     SparseCoordSYCLHashBackend backend(

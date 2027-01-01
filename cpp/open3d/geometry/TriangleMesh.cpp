@@ -996,6 +996,11 @@ TriangleMesh &TriangleMesh::RepairNonManifoldEdges() {
         const int fb = kv.second[1];
         const Eigen::Vector3i &ta = triangles_[fa];
         const Eigen::Vector3i &tb = triangles_[fb];
+        // Skip degenerate triangles with repeated vertex indices.
+        if (ta(0) == ta(1) || ta(1) == ta(2) || ta(0) == ta(2) ||
+            tb(0) == tb(1) || tb(1) == tb(2) || tb(0) == tb(2)) {
+            continue;
+        }
 
         int ua = -1, va = -1, ub = -1, vb = -1;
         for (int k = 0; k < 3; ++k) {

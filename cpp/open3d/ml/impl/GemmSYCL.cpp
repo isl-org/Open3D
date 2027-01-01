@@ -71,6 +71,7 @@
 #include <cutlass/layout/matrix.h>
 
 #include <array>
+#include <cstdint>
 #include <cute/tensor.hpp>
 #include <cutlass/epilogue/collective/collective_builder.hpp>
 #include <cutlass/gemm/collective/collective_builder.hpp>
@@ -243,6 +244,9 @@ std::pair<cutlass::Status, sycl::event> RunGemmXmxTf32RowMajorOutput(
     void* workspace = nullptr;
     if (workspace_size > 0) {
         workspace = sycl::malloc_device(workspace_size, queue);
+        if (!workspace) {
+            return {cutlass::Status::kErrorInternal, sycl::event()};
+        }
     }
 
     auto status = gemm_op.can_implement(arguments);
@@ -279,7 +283,7 @@ std::pair<cutlass::Status, sycl::event> RunGemmXmxTf32RowMajorOutput(
         queue.submit([&](sycl::handler& cgh) {
             cgh.depends_on(done);
             cgh.host_task(
-                    [workspace, &queue]() { sycl::free(workspace, queue); });
+                    [workspace, queue]() mutable { sycl::free(workspace, queue); });
         });
     }
     return {status, done};
@@ -375,6 +379,9 @@ std::pair<cutlass::Status, sycl::event> RunGemmIeeeFp32RowMajorOutput(
     void* workspace = nullptr;
     if (workspace_size > 0) {
         workspace = sycl::malloc_device(workspace_size, queue);
+        if (!workspace) {
+            return {cutlass::Status::kErrorInternal, sycl::event()};
+        }
     }
 
     auto status = gemm_op.can_implement(arguments);
@@ -401,7 +408,7 @@ std::pair<cutlass::Status, sycl::event> RunGemmIeeeFp32RowMajorOutput(
         queue.submit([&](sycl::handler& cgh) {
             cgh.depends_on(done);
             cgh.host_task(
-                    [workspace, &queue]() { sycl::free(workspace, queue); });
+                    [workspace, queue]() mutable { sycl::free(workspace, queue); });
         });
     }
     return {status, done};
@@ -497,6 +504,9 @@ std::pair<cutlass::Status, sycl::event> RunGemmXmxHalfRowMajorOutput(
     void* workspace = nullptr;
     if (workspace_size > 0) {
         workspace = sycl::malloc_device(workspace_size, queue);
+        if (!workspace) {
+            return {cutlass::Status::kErrorInternal, sycl::event()};
+        }
     }
 
     auto status = gemm_op.can_implement(arguments);
@@ -518,7 +528,7 @@ std::pair<cutlass::Status, sycl::event> RunGemmXmxHalfRowMajorOutput(
         queue.submit([&](sycl::handler& cgh) {
             cgh.depends_on(done);
             cgh.host_task(
-                    [workspace, &queue]() { sycl::free(workspace, queue); });
+                    [workspace, queue]() mutable { sycl::free(workspace, queue); });
         });
     }
     return {status, done};
@@ -558,66 +568,82 @@ std::pair<cutlass::Status, sycl::event> RunGemmHalfViaFp32Fallback(
     float* A_f = sycl::malloc_device<float>(size_a, queue);
     float* B_f = sycl::malloc_device<float>(size_b, queue);
     float* C_f = sycl::malloc_device<float>(size_c, queue);
+    if (!A_f || !B_f || !C_f) {
+        if (A_f) sycl::free(A_f, queue);
+        if (B_f) sycl::free(B_f, queue);
+        if (C_f) sycl::free(C_f, queue);
+        return {cutlass::Status::kErrorInternal, sycl::event()};
+    }
 
-    auto cast_in_a = queue.submit([&](sycl::handler& cgh) {
-        cgh.depends_on(deps);
-        cgh.parallel_for(sycl::range<1>(size_a), [=](sycl::id<1> idx) {
-            const int64_t r = static_cast<int64_t>(idx[0]) / cols_a;
-            const int64_t c = static_cast<int64_t>(idx[0]) % cols_a;
-            A_f[idx[0]] = static_cast<float>(A[r * lda + c]);
-        });
-    });
-    auto cast_in_b = queue.submit([&](sycl::handler& cgh) {
-        cgh.depends_on(deps);
-        cgh.parallel_for(sycl::range<1>(size_b), [=](sycl::id<1> idx) {
-            const int64_t r = static_cast<int64_t>(idx[0]) / cols_b;
-            const int64_t c = static_cast<int64_t>(idx[0]) % cols_b;
-            B_f[idx[0]] = static_cast<float>(B[r * ldb + c]);
-        });
-    });
-    sycl::event cast_in_c;
-    if (beta != 0.0f) {
-        cast_in_c = queue.submit([&](sycl::handler& cgh) {
+    sycl::event cast_out;
+    try {
+        auto cast_in_a = queue.submit([&](sycl::handler& cgh) {
             cgh.depends_on(deps);
-            cgh.parallel_for(sycl::range<1>(size_c), [=](sycl::id<1> idx) {
-                const int64_t r = static_cast<int64_t>(idx[0]) / n;
-                const int64_t c = static_cast<int64_t>(idx[0]) % n;
-                C_f[idx[0]] = static_cast<float>(C[r * ldc + c]);
+            cgh.parallel_for(sycl::range<1>(size_a), [=](sycl::id<1> idx) {
+                const int64_t r = static_cast<int64_t>(idx[0]) / cols_a;
+                const int64_t c = static_cast<int64_t>(idx[0]) % cols_a;
+                A_f[idx[0]] = static_cast<float>(A[r * lda + c]);
             });
         });
-    } else {
-        cast_in_c = queue.fill(C_f, 0.0f, size_c, deps);
-    }
-
-    auto gemm_res = RunGemmIeeeFp32RowMajorOutput<
-            cute::Shape<cute::_16, cute::_16, cute::_8>, LayoutA, LayoutB>(
-            queue, m, n, k, alpha, A_f, cols_a, B_f, cols_b, beta, C_f, n, C_f,
-            n, {cast_in_a, cast_in_b, cast_in_c});
-
-    if (gemm_res.first != cutlass::Status::kSuccess) {
-        sycl::free(A_f, queue);
-        sycl::free(B_f, queue);
-        sycl::free(C_f, queue);
-        return gemm_res;
-    }
-
-    sycl::event cast_out = queue.submit([&](sycl::handler& cgh) {
-        cgh.depends_on(gemm_res.second);
-        cgh.parallel_for(sycl::range<1>(size_c), [=](sycl::id<1> idx) {
-            const int64_t r = static_cast<int64_t>(idx[0]) / n;
-            const int64_t c = static_cast<int64_t>(idx[0]) % n;
-            C[r * ldc + c] = static_cast<T>(C_f[idx[0]]);
+        auto cast_in_b = queue.submit([&](sycl::handler& cgh) {
+            cgh.depends_on(deps);
+            cgh.parallel_for(sycl::range<1>(size_b), [=](sycl::id<1> idx) {
+                const int64_t r = static_cast<int64_t>(idx[0]) / cols_b;
+                const int64_t c = static_cast<int64_t>(idx[0]) % cols_b;
+                B_f[idx[0]] = static_cast<float>(B[r * ldb + c]);
+            });
         });
-    });
+        sycl::event cast_in_c;
+        if (beta != 0.0f) {
+            cast_in_c = queue.submit([&](sycl::handler& cgh) {
+                cgh.depends_on(deps);
+                cgh.parallel_for(sycl::range<1>(size_c), [=](sycl::id<1> idx) {
+                    const int64_t r = static_cast<int64_t>(idx[0]) / n;
+                    const int64_t c = static_cast<int64_t>(idx[0]) % n;
+                    C_f[idx[0]] = static_cast<float>(C[r * ldc + c]);
+                });
+            });
+        } else {
+            cast_in_c = queue.fill(C_f, 0.0f, size_c, deps);
+        }
 
-    queue.submit([&](sycl::handler& cgh) {
-        cgh.depends_on(cast_out);
-        cgh.host_task([A_f, B_f, C_f, &queue]() {
+        auto gemm_res = RunGemmIeeeFp32RowMajorOutput<
+                cute::Shape<cute::_16, cute::_16, cute::_8>, LayoutA, LayoutB>(
+                queue, m, n, k, alpha, A_f, cols_a, B_f, cols_b, beta, C_f, n,
+                C_f, n, {cast_in_a, cast_in_b, cast_in_c});
+
+        if (gemm_res.first != cutlass::Status::kSuccess) {
+            queue.wait();
             sycl::free(A_f, queue);
             sycl::free(B_f, queue);
             sycl::free(C_f, queue);
+            return gemm_res;
+        }
+
+        cast_out = queue.submit([&](sycl::handler& cgh) {
+            cgh.depends_on(gemm_res.second);
+            cgh.parallel_for(sycl::range<1>(size_c), [=](sycl::id<1> idx) {
+                const int64_t r = static_cast<int64_t>(idx[0]) / n;
+                const int64_t c = static_cast<int64_t>(idx[0]) % n;
+                C[r * ldc + c] = static_cast<T>(C_f[idx[0]]);
+            });
         });
-    });
+
+        queue.submit([&](sycl::handler& cgh) {
+            cgh.depends_on(cast_out);
+            cgh.host_task([A_f, B_f, C_f, queue]() mutable {
+                sycl::free(A_f, queue);
+                sycl::free(B_f, queue);
+                sycl::free(C_f, queue);
+            });
+        });
+    } catch (...) {
+        queue.wait();
+        sycl::free(A_f, queue);
+        sycl::free(B_f, queue);
+        sycl::free(C_f, queue);
+        throw;
+    }
 
     return {cutlass::Status::kSuccess, cast_out};
 }
@@ -768,8 +794,13 @@ sycl::event GemmColumnMajorSYCL(sycl::queue& queue,
         using CutlassT = typename SyclToCutlassType<T>::type;
         std::pair<cutlass::Status, sycl::event> result{
                 cutlass::Status::kErrorNotSupported, sycl::event()};
-        if (IsAligned(lda, 8) && IsAligned(ldb, 8) && IsAligned(ldc, 8) &&
-            IsAligned(m, 8) && IsAligned(n, 8) && IsAligned(k, 8)) {
+        const bool ptrs_aligned =
+                (reinterpret_cast<uintptr_t>(A) % 16 == 0) &&
+                (reinterpret_cast<uintptr_t>(B) % 16 == 0) &&
+                (reinterpret_cast<uintptr_t>(C) % 16 == 0);
+        if (ptrs_aligned && IsAligned(lda, 8) && IsAligned(ldb, 8) &&
+            IsAligned(ldc, 8) && IsAligned(m, 8) && IsAligned(n, 8) &&
+            IsAligned(k, 8)) {
             // Note: swapped dimensions are (rows=n, cols=m, inner=k).
             if (n >= 128 && m >= 128 && k >= 32) {
                 result = RunGemmXmxHalfRowMajorOutput<TileXLHalf,
@@ -785,7 +816,8 @@ sycl::event GemmColumnMajorSYCL(sycl::queue& queue,
                                                       T>(
                         queue, n, m, k, alpha, B, ldb, A, lda, beta, C, ldc, C,
                         ldc, deps);
-            } else {
+            }
+            if (result.first != cutlass::Status::kSuccess) {
                 result = RunGemmXmxHalfRowMajorOutput<TileHalf, SwappedLayoutA,
                                                       SwappedLayoutB, CutlassT,
                                                       T>(
@@ -794,6 +826,14 @@ sycl::event GemmColumnMajorSYCL(sycl::queue& queue,
             }
         }
         if (result.first != cutlass::Status::kSuccess) {
+            static std::once_flag warned_half_fp32_fallback;
+            std::call_once(warned_half_fp32_fallback, [&]() {
+                utility::LogWarning(
+                        "GemmSYCL: half/bf16 XMX GEMM path unavailable for "
+                        "problem (m={}, n={}, k={}, lda={}, ldb={}, ldc={}, "
+                        "ptrs_aligned={}); falling back to FP32 widened GEMM.",
+                        m, n, k, lda, ldb, ldc, ptrs_aligned);
+            });
             result = RunGemmHalfViaFp32Fallback<SwappedLayoutA, SwappedLayoutB,
                                                 T>(queue, n, m, k, alpha, B,
                                                    ldb, A, lda, beta, C, ldc,

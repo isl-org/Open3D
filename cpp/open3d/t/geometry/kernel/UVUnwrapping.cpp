@@ -161,9 +161,42 @@ std::tuple<float, int, int> ComputeUVAtlas(TriangleMesh& mesh,
     if (parallel_partitions > 1 && num_faces > 0) {
         core::Tensor chart_ids_cpu;
         if (mesh.HasTriangleAttr("chart_ids")) {
-            chart_ids_cpu = mesh.GetTriangleAttr("chart_ids")
-                                    .To(core::Device(), core::Int32)
-                                    .Contiguous();
+            const core::Tensor raw_cids = mesh.GetTriangleAttr("chart_ids");
+            const auto dtype_code = raw_cids.GetDtype().GetDtypeCode();
+            if (dtype_code != core::Dtype::DtypeCode::Int &&
+                dtype_code != core::Dtype::DtypeCode::UInt) {
+                utility::LogError(
+                        "Triangle attribute 'chart_ids' must have an integer "
+                        "dtype, got {}.",
+                        raw_cids.GetDtype().ToString());
+            }
+            if (raw_cids.GetShape() != core::SizeVector{num_faces}) {
+                utility::LogError(
+                        "Triangle attribute 'chart_ids' must have shape {{{}}}, "
+                        "got {}.",
+                        num_faces, raw_cids.GetShape().ToString());
+            }
+            core::Tensor cids_i64 =
+                    raw_cids.To(core::Device(), core::Int64).Contiguous();
+            const int64_t* cids64 = cids_i64.GetDataPtr<int64_t>();
+            constexpr int64_t kMaxChartIdSlack = 16;
+            const int64_t max_allowed_cid =
+                    std::max<int64_t>(num_faces * kMaxChartIdSlack, 1048576);
+            for (int64_t i = 0; i < num_faces; ++i) {
+                if (cids64[i] < 0) {
+                    utility::LogError(
+                            "Triangle attribute 'chart_ids' must be "
+                            "non-negative, got {} at face {}.",
+                            cids64[i], i);
+                }
+                if (cids64[i] > max_allowed_cid) {
+                    utility::LogError(
+                            "Triangle attribute 'chart_ids' value {} at face "
+                            "{} exceeds maximum allowed ID {}.",
+                            cids64[i], i, max_allowed_cid);
+                }
+            }
+            chart_ids_cpu = cids_i64.To(core::Int32).Contiguous();
         } else {
             TriangleMesh dev_tmp(mesh.GetVertexPositions().Contiguous(),
                                  mesh.GetTriangleIndices().Contiguous());

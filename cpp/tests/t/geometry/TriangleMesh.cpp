@@ -1957,12 +1957,70 @@ TEST_P(TriangleMeshPermuteDevices, ComputeVertexNormalsCreaseAngle) {
     EXPECT_EQ(box.GetVertexColors().GetLength(), 24);
     EXPECT_EQ(box.GetTriangleIndices().GetLength(), 12);
 
-    // Unsplit path when crease_angle_deg >= 180
+    // Unsplit path when crease_angle_deg >= 180 or <= 0
     auto box2 = t::geometry::TriangleMesh::CreateBox(1.0, 1.0, 1.0,
                                                      core::Float32, core::Int32,
                                                      device);
     box2.ComputeVertexNormals(true, 180.0);
     EXPECT_EQ(box2.GetVertexPositions().GetLength(), 8);
+
+    auto box3 = t::geometry::TriangleMesh::CreateBox(1.0, 1.0, 1.0,
+                                                     core::Float32, core::Int32,
+                                                     device);
+    box3.ComputeVertexNormals(true, 0.0);
+    EXPECT_EQ(box3.GetVertexPositions().GetLength(), 8);
+
+    auto box4 = t::geometry::TriangleMesh::CreateBox(1.0, 1.0, 1.0,
+                                                     core::Float32, core::Int32,
+                                                     device);
+    box4.ComputeVertexNormals(true, -5.0);
+    EXPECT_EQ(box4.GetVertexPositions().GetLength(), 8);
+}
+
+TEST_P(TriangleMeshPermuteDevices, MeshCleanupEdgeCasesAndValidation) {
+    core::Device device = GetParam();
+
+    // Empty mesh should be a clean no-op across all native mesh ops.
+    t::geometry::TriangleMesh empty(
+            core::Tensor({0, 3}, core::Float32, device),
+            core::Tensor({0, 3}, core::Int32, device));
+    empty.RemoveDuplicatedTriangles();
+    empty.RepairNonManifoldEdges();
+    empty.RemoveSmallConnectedComponents();
+    empty.OrientTriangles();
+    EXPECT_EQ(empty.ComputeCharts(), 0);
+    auto empty_simp = empty.SimplifyQuadricDecimation(int64_t{10});
+    EXPECT_EQ(empty_simp.GetTriangleIndices().GetLength(), 0);
+
+    // All-degenerate mesh should compact down to zero triangles.
+    core::Tensor dverts(std::vector<float>{0, 0, 0, 1, 0, 0, 2, 0, 0}, {3, 3},
+                        core::Float32, device);
+    core::Tensor dtris(std::vector<int32_t>{0, 0, 1, 0, 1, 2}, {2, 3},
+                       core::Int32, device);
+    t::geometry::TriangleMesh degen(dverts, dtris);
+    degen.RemoveDuplicatedTriangles();
+    EXPECT_EQ(degen.GetTriangleIndices().GetLength(), 0);
+
+    // OrientTriangles rejects mismatched ref_face_normals shape and device.
+    auto box = t::geometry::TriangleMesh::CreateBox(1.0, 1.0, 1.0,
+                                                    core::Float32, core::Int32,
+                                                    device);
+    EXPECT_ANY_THROW(box.OrientTriangles(
+            core::Tensor::Zeros({1, 3}, core::Float32, device)));
+    if (device != core::Device("CPU:0")) {
+        EXPECT_ANY_THROW(box.OrientTriangles(core::Tensor::Zeros(
+                {box.GetTriangleIndices().GetLength(), 3}, core::Float32,
+                core::Device("CPU:0"))));
+    }
+
+    // SimplifyQuadricDecimation validates parameter ranges.
+    EXPECT_ANY_THROW(box.SimplifyQuadricDecimation(int64_t{4}, -1.0));
+    EXPECT_ANY_THROW(box.SimplifyQuadricDecimation(int64_t{4}, 1.0, -1.0));
+    EXPECT_ANY_THROW(box.SimplifyQuadricDecimation(int64_t{4}, 1.0, 1.0, -1.0));
+    EXPECT_ANY_THROW(
+            box.SimplifyQuadricDecimation(int64_t{4}, 1.0, 1.0, 0.0, -1.0));
+    EXPECT_ANY_THROW(
+            box.SimplifyQuadricDecimation(int64_t{4}, 1.0, 1.0, 0.0, 0.0, 0));
 }
 
 }  // namespace tests

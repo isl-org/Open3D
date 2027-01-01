@@ -55,7 +55,10 @@ public:
         return q;
     }
 
-    bool IsInvertible() const {
+    bool IsInvertible(bool scale_invariant = false) const {
+        if (!scale_invariant) {
+            return std::fabs(A_.determinant()) > 1e-4;
+        }
         const double scale = A_.trace() / 3.0;
         if (scale <= 1e-18) {
             return false;
@@ -376,7 +379,7 @@ std::shared_ptr<TriangleMesh> TriangleMesh::SimplifyQuadricDecimation(
         } else if (use_reg && !b0 && b1) {
             vbar = v1;
             cost = Qbar.Eval(vbar);
-        } else if (Qbar.IsInvertible()) {
+        } else if (Qbar.IsInvertible(use_reg)) {
             vbar = Qbar.Minimum();
             if ((vbar - vmid).squaredNorm() <= 4.0 * edge_len2 + 1e-18) {
                 cost = Qbar.Eval(vbar);
