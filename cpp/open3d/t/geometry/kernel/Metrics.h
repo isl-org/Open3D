@@ -16,11 +16,15 @@ namespace geometry {
 
 /// Common code for computing geometry metrics from pairwise point distances.
 /// This function expects Euclidean distances as input and returns the requested
-/// metrics between point clouds / meshes.
+/// metrics between point clouds / meshes. Optional normal cosine tensors
+/// (|n_src · n_nn|) are required when Metric::NormalConsistency is requested
+/// (Mescheder et al., CVPR 2019).
 core::Tensor ComputeMetricsCommon(core::Tensor distance12,
                                   core::Tensor distance21,
                                   std::vector<Metric> metrics,
-                                  MetricParameters params);
+                                  MetricParameters params,
+                                  core::Tensor normal_cos12 = core::Tensor(),
+                                  core::Tensor normal_cos21 = core::Tensor());
 }  // namespace geometry
 }  // namespace t
 }  // namespace open3d

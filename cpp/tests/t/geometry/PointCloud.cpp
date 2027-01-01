@@ -1645,5 +1645,75 @@ TEST_P(PointCloudPermuteDevices, ComputeConvexHull) {
                               7, 4, 6});
 }
 
+TEST(PointCloudMetrics, NormalConsistencyAndPercentiles) {
+    auto box = t::geometry::TriangleMesh::CreateBox();
+    core::Tensor pos = box.GetVertexPositions();
+    t::geometry::PointCloud pcd1(pos.Clone());
+    t::geometry::PointCloud pcd2(pos * 1.1f);
+
+    // Without normals, NormalConsistency must throw.
+    EXPECT_ANY_THROW(
+            pcd1.ComputeMetrics(pcd2, {t::geometry::Metric::NormalConsistency}));
+
+    // Empty percentiles preserve backward-compatible output length.
+    t::geometry::MetricParameters params_default;
+    params_default.fscore_radius = {0.01f, 0.11f, 0.15f, 0.18f};
+    auto m_default = pcd1.ComputeMetrics(
+            pcd2,
+            {t::geometry::Metric::ChamferDistance,
+             t::geometry::Metric::HausdorffDistance,
+             t::geometry::Metric::FScore},
+            params_default);
+    EXPECT_EQ(m_default.GetLength(), 6);
+
+    // Percentiles append [p1, p2, ...] after base metric for CD & HD.
+    t::geometry::MetricParameters params_pct;
+    params_pct.percentiles = {50.0f, 100.0f};
+    auto m_pct = pcd1.ComputeMetrics(
+            pcd2,
+            {t::geometry::Metric::ChamferDistance,
+             t::geometry::Metric::HausdorffDistance},
+            params_pct);
+    ASSERT_EQ(m_pct.GetLength(), 6);
+    auto v = m_pct.ToFlatVector<float>();
+    EXPECT_NEAR(v[0], m_default[0].Item<float>(), 1e-5f);  // CD mean
+    EXPECT_NEAR(v[3], m_default[1].Item<float>(), 1e-5f);  // HD max
+    EXPECT_NEAR(v[5], v[3], 1e-5f);                        // HD p100 == max
+
+    // Invalid percentile throws.
+    t::geometry::MetricParameters bad_pct;
+    bad_pct.percentiles = {0.0f};
+    EXPECT_ANY_THROW(pcd1.ComputeMetrics(
+            pcd2, {t::geometry::Metric::HausdorffDistance}, bad_pct));
+
+    // NormalConsistency: 1.0 on identical normals, < 1.0 on orthogonal/mixed.
+    core::Tensor n_z = core::Tensor::Init<float>({{0, 0, 1},
+                                                  {0, 0, 1},
+                                                  {0, 0, 1},
+                                                  {0, 0, 1},
+                                                  {0, 0, 1},
+                                                  {0, 0, 1},
+                                                  {0, 0, 1},
+                                                  {0, 0, 1}});
+    pcd1.SetPointNormals(n_z.Clone());
+    pcd2.SetPointNormals(n_z.Clone());
+    auto nc_same = pcd1.ComputeMetrics(
+            pcd2, {t::geometry::Metric::NormalConsistency});
+    EXPECT_NEAR(nc_same[0].Item<float>(), 1.0f, 1e-5f);
+
+    core::Tensor n_x = core::Tensor::Init<float>({{1, 0, 0},
+                                                  {1, 0, 0},
+                                                  {1, 0, 0},
+                                                  {1, 0, 0},
+                                                  {1, 0, 0},
+                                                  {1, 0, 0},
+                                                  {1, 0, 0},
+                                                  {1, 0, 0}});
+    pcd2.SetPointNormals(n_x);
+    auto nc_orth = pcd1.ComputeMetrics(
+            pcd2, {t::geometry::Metric::NormalConsistency});
+    EXPECT_NEAR(nc_orth[0].Item<float>(), 0.0f, 1e-5f);
+}
+
 }  // namespace tests
 }  // namespace open3d

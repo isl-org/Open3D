@@ -216,6 +216,25 @@ def test_metrics():
         rtol=1e-6)
 
 
+def test_metrics_normal_consistency_and_percentiles():
+    from open3d.t.geometry import TriangleMesh, PointCloud, Metric, MetricParameters
+    pos = TriangleMesh.create_box().vertex.positions
+    pcd1 = PointCloud(pos.clone())
+    pcd2 = PointCloud(pos * 1.1)
+    n = o3c.Tensor(np.tile([0.0, 0.0, 1.0], (pos.shape[0], 1)), o3c.float32)
+    pcd1.point.normals = n.clone()
+    pcd2.point.normals = n.clone()
+    params = MetricParameters(percentiles=(50.0, 100.0))
+    assert list(params.percentiles) == [50.0, 100.0]
+    m = pcd1.compute_metrics(
+        pcd2, (Metric.HausdorffDistance, Metric.NormalConsistency), params)
+    vals = m.cpu().numpy()
+    assert vals.shape == (4,)
+    np.testing.assert_allclose(vals[0], np.sqrt(3) / 10, rtol=1e-6)
+    np.testing.assert_allclose(vals[2], vals[0], rtol=1e-6)
+    np.testing.assert_allclose(vals[3], 1.0, rtol=1e-6)
+
+
 @pytest.mark.parametrize("device", list_devices())
 def test_project_to_depth_image(device):
     """Project point cloud to depth image; check shape and non-empty depth."""

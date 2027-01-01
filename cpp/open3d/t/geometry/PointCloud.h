@@ -827,6 +827,13 @@ public:
     ///   R(X,Y|d)}
     /// \f}
 
+    /// \brief Compute various metrics between two point clouds.
+    ///
+    /// Supports ChamferDistance, HausdorffDistance, FScore, and
+    /// NormalConsistency (Mescheder et al., "Occupancy Networks: Learning 3D
+    /// Reconstruction in Function Space", CVPR 2019). NormalConsistency
+    /// requires point normals on both point clouds.
+    ///
     /// \param pcd2 Other point cloud to compare with.
     /// \param metrics List of Metric s to compute.  Multiple metrics can be
     /// computed at once for efficiency.

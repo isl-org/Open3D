@@ -1831,8 +1831,35 @@ core::Tensor PointCloud::ComputeMetrics(const PointCloud& pcd2,
     std::tie(indices12, sqr_distance12) = tree2.KnnSearch(points1, 1);
     std::tie(indices21, sqr_distance21) = tree1.KnnSearch(points2, 1);
 
+    core::Tensor normal_cos12, normal_cos21;
+    const bool need_normals =
+            std::find(metrics.begin(), metrics.end(),
+                      Metric::NormalConsistency) != metrics.end();
+    if (need_normals) {
+        if (!HasPointNormals() || !pcd2.HasPointNormals()) {
+            utility::LogError(
+                    "Metric::NormalConsistency requires point normals on both "
+                    "point clouds.");
+        }
+        auto normalize_rows = [](const core::Tensor& n) {
+            core::Tensor nf = n.To(core::Device("CPU:0"), core::Float32)
+                                      .Contiguous();
+            core::Tensor norms =
+                    (nf * nf).Sum({-1}, true).Sqrt().Clip_(1e-12f, INFINITY);
+            return nf / norms;
+        };
+        core::Tensor n1 = normalize_rows(GetPointNormals());
+        core::Tensor n2 = normalize_rows(pcd2.GetPointNormals());
+        core::Tensor idx12 = indices12.Reshape({-1}).To(core::Int64);
+        core::Tensor idx21 = indices21.Reshape({-1}).To(core::Int64);
+        core::Tensor nn_n2 = n2.IndexGet({idx12});
+        core::Tensor nn_n1 = n1.IndexGet({idx21});
+        normal_cos12 = (n1 * nn_n2).Sum({-1}).Abs();
+        normal_cos21 = (n2 * nn_n1).Sum({-1}).Abs();
+    }
+
     return ComputeMetricsCommon(sqr_distance12.Sqrt_(), sqr_distance21.Sqrt_(),
-                                metrics, params);
+                                metrics, params, normal_cos12, normal_cos21);
 }
 
 bool PointCloud::IsGaussianSplat() const {

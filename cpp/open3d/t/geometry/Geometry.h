@@ -10,6 +10,7 @@
 #include <fmt/format.h>
 
 #include <string>
+#include <vector>
 
 #include "open3d/core/Device.h"
 
@@ -98,7 +99,11 @@ private:
 enum class Metric {
     ChamferDistance,    ///< Chamfer Distance
     HausdorffDistance,  ///< Hausdorff Distance
-    FScore              ///< F-Score
+    FScore,             ///< F-Score
+    /// Normal Consistency: 0.5 * (mean(|n1 · n_nn1|) + mean(|n2 · n_nn2|))
+    /// (Mescheder et al., "Occupancy Networks: Learning 3D Reconstruction in
+    /// Function Space", CVPR 2019).
+    NormalConsistency
 };
 
 /// Holder for various parameters required by metrics
@@ -110,10 +115,15 @@ struct MetricParameters {
     /// distance computation. This specifies the number of points sampled. No
     /// sampling is done for point clouds.
     size_t n_sampled_points = 1000;
+    /// Optional percentiles in (0, 100] for HausdorffDistance and
+    /// ChamferDistance. When empty (default), each emits 1 value ([max] /
+    /// [mean]). When non-empty, each emits [base_metric, p1, p2, ...].
+    std::vector<float> percentiles = {};
     std::string ToString() const {
         return fmt::format(
-                "MetricParameters: fscore_radius={}, n_sampled_points={}",
-                fscore_radius, n_sampled_points);
+                "MetricParameters: fscore_radius={}, n_sampled_points={}, "
+                "percentiles={}",
+                fscore_radius, n_sampled_points, percentiles);
     }
 };
 

@@ -57,6 +57,9 @@ void pybind_geometry_declarations(py::module& m) {
             .value("HausdorffDistance", Metric::HausdorffDistance,
                    "Hausdorff Distance")
             .value("FScore", Metric::FScore, "F-Score")
+            .value("NormalConsistency", Metric::NormalConsistency,
+                   "Normal Consistency (Mescheder et al., Occupancy Networks, "
+                   "CVPR 2019)")
             .export_values()
             .finalize();
     py::class_<MetricParameters> metric_parameters(
@@ -93,12 +96,15 @@ void pybind_geometry_definitions(py::module& m) {
     // Use std::deque instead of std::vector to enable automatic Python list /
     // tuple conversion. FIXME: Ideally this should work for std::vector.
     metric_parameters
-            .def(py::init([](const std::deque<float>& fsr, size_t nsp) {
+            .def(py::init([](const std::deque<float>& fsr, size_t nsp,
+                             const std::deque<float>& pcts) {
                      std::vector<float> fsrvec{fsr.begin(), fsr.end()};
-                     return MetricParameters{fsrvec, nsp};
+                     std::vector<float> pctvec{pcts.begin(), pcts.end()};
+                     return MetricParameters{fsrvec, nsp, pctvec};
                  }),
                  "fscore_radius"_a = std::deque<float>{0.01f},
-                 "n_sampled_points"_a = 1000)
+                 "n_sampled_points"_a = 1000,
+                 "percentiles"_a = std::deque<float>{})
             .def_property(
                     "fscore_radius",
                     [](const MetricParameters& self) {  // getter
@@ -119,6 +125,21 @@ void pybind_geometry_definitions(py::module& m) {
                            "triangle meshes before distance computation. This "
                            "specifies the number of points sampled. No "
                            "sampling is done for point clouds.")
+            .def_property(
+                    "percentiles",
+                    [](const MetricParameters& self) {  // getter
+                        return std::deque<float>(self.percentiles.begin(),
+                                                 self.percentiles.end());
+                    },
+                    [](MetricParameters& self,
+                       const std::deque<float>& pcts) {  // setter
+                        self.percentiles =
+                                std::vector<float>(pcts.begin(), pcts.end());
+                    },
+                    "Optional percentiles in (0, 100] for HausdorffDistance "
+                    "and ChamferDistance. When empty (default), each emits "
+                    "1 value ([max] / [mean]). When non-empty, each emits "
+                    "[base_metric, p1, p2, ...].")
             .def("__repr__", &MetricParameters::ToString);
 
     pybind_geometry_class_definitions(m_geometry);
