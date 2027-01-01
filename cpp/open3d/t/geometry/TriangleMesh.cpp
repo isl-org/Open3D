@@ -2159,6 +2159,337 @@ core::Tensor TriangleMesh::GetNonManifoldEdges(
     return result;
 }
 
+std::string TopologyMetrics::ToString() const {
+    auto fmt_i = [](const std::optional<int64_t> &v) {
+        return v.has_value() ? std::to_string(*v) : std::string("None");
+    };
+    auto fmt_d = [](const std::optional<double> &v) {
+        return v.has_value() ? fmt::format("{:.6g}", *v) : std::string("None");
+    };
+    auto fmt_b = [](const std::optional<bool> &v) {
+        return v.has_value() ? (*v ? std::string("true") : std::string("false"))
+                             : std::string("None");
+    };
+    return fmt::format(
+            "TopologyMetrics(num_non_manifold_edges={}, "
+            "num_boundary_edges={}, num_non_manifold_vertices={}, "
+            "num_degenerate_faces={}, num_connected_components={}, "
+            "num_flipped_winding_faces={}, flipped_winding_ratio={}, "
+            "is_orientable={})",
+            fmt_i(num_non_manifold_edges), fmt_i(num_boundary_edges),
+            fmt_i(num_non_manifold_vertices), fmt_i(num_degenerate_faces),
+            fmt_i(num_connected_components), fmt_i(num_flipped_winding_faces),
+            fmt_d(flipped_winding_ratio), fmt_b(is_orientable));
+}
+
+std::string UVAtlasMetrics::ToString() const {
+    auto fmt_i = [](const std::optional<int64_t> &v) {
+        return v.has_value() ? std::to_string(*v) : std::string("None");
+    };
+    auto fmt_d = [](const std::optional<double> &v) {
+        return v.has_value() ? fmt::format("{:.6g}", *v) : std::string("None");
+    };
+    return fmt::format(
+            "UVAtlasMetrics(num_uv_charts={}, atlas_utilization={}, "
+            "uv_overlap_ratio={}, texel_density_mean={}, "
+            "texel_density_cv={}, texel_density_p95_p05_ratio={}, "
+            "num_degenerate_uv_faces={})",
+            fmt_i(num_uv_charts), fmt_d(atlas_utilization),
+            fmt_d(uv_overlap_ratio), fmt_d(texel_density_mean),
+            fmt_d(texel_density_cv), fmt_d(texel_density_p95_p05_ratio),
+            fmt_i(num_degenerate_uv_faces));
+}
+
+TopologyMetrics TriangleMesh::ComputeTopologyMetrics(
+        std::vector<TopologyMetric> metrics,
+        double area_eps,
+        const core::Tensor &ref_face_normals) const {
+    bool need_nme = false, need_bnd = false, need_nmv = false, need_deg = false,
+         need_cc = false, need_flip = false, need_ori = false;
+    for (TopologyMetric m : metrics) {
+        switch (m) {
+            case TopologyMetric::NonManifoldEdges:
+                need_nme = true;
+                break;
+            case TopologyMetric::BoundaryEdges:
+                need_bnd = true;
+                break;
+            case TopologyMetric::NonManifoldVertices:
+                need_nmv = true;
+                break;
+            case TopologyMetric::DegenerateFaces:
+                need_deg = true;
+                break;
+            case TopologyMetric::ConnectedComponents:
+                need_cc = true;
+                break;
+            case TopologyMetric::FlippedWindingFaces:
+                need_flip = true;
+                break;
+            case TopologyMetric::IsOrientable:
+                need_ori = true;
+                break;
+            case TopologyMetric::All:
+                need_nme = need_bnd = need_nmv = need_deg = need_cc =
+                        need_flip = need_ori = true;
+                break;
+        }
+    }
+
+    kernel::trianglemesh::TopologyMetricsResult k_res;
+    if (HasVertexPositions() && HasTriangleIndices() &&
+        GetTriangleIndices().GetLength() > 0) {
+        const core::Device device = GetDevice();
+        core::Tensor verts = GetVertexPositions().Contiguous();
+        core::Tensor tris = GetTriangleIndices().Contiguous();
+        if (device.IsCPU()) {
+            k_res = kernel::trianglemesh::ComputeTopologyMetricsCPU(
+                    verts, tris, need_nme, need_bnd, need_nmv, need_deg,
+                    need_cc, need_flip, need_ori, area_eps, ref_face_normals);
+        } else if (device.IsSYCL()) {
+#ifdef BUILD_SYCL_MODULE
+            k_res = kernel::trianglemesh::ComputeTopologyMetricsSYCL(
+                    verts, tris, need_nme, need_bnd, need_nmv, need_deg,
+                    need_cc, need_flip, need_ori, area_eps, ref_face_normals);
+#else
+            utility::LogError("Not compiled with SYCL support.");
+#endif
+        } else if (device.IsCUDA()) {
+#ifdef BUILD_CUDA_MODULE
+            k_res = kernel::trianglemesh::ComputeTopologyMetricsCUDA(
+                    verts, tris, need_nme, need_bnd, need_nmv, need_deg,
+                    need_cc, need_flip, need_ori, area_eps, ref_face_normals);
+#else
+            utility::LogError("Not compiled with CUDA support.");
+#endif
+        } else {
+            utility::LogError("Unsupported device {}", device.ToString());
+        }
+    }
+
+    TopologyMetrics out;
+    if (need_nme) out.num_non_manifold_edges = k_res.num_non_manifold_edges;
+    if (need_bnd) out.num_boundary_edges = k_res.num_boundary_edges;
+    if (need_nmv)
+        out.num_non_manifold_vertices = k_res.num_non_manifold_vertices;
+    if (need_deg) out.num_degenerate_faces = k_res.num_degenerate_faces;
+    if (need_cc) out.num_connected_components = k_res.num_connected_components;
+    if (need_flip) {
+        out.num_flipped_winding_faces = k_res.num_flipped_winding_faces;
+        out.flipped_winding_ratio = k_res.flipped_winding_ratio;
+    }
+    if (need_ori) out.is_orientable = k_res.is_orientable;
+    return out;
+}
+
+bool TriangleMesh::IsEdgeManifold(bool allow_boundary_edges) const {
+    if (!HasVertexPositions() || !HasTriangleIndices() ||
+        GetTriangleIndices().GetLength() == 0) {
+        return true;
+    }
+    std::vector<TopologyMetric> req = {TopologyMetric::NonManifoldEdges};
+    if (!allow_boundary_edges) {
+        req.push_back(TopologyMetric::BoundaryEdges);
+    }
+    const auto m = ComputeTopologyMetrics(req);
+    return (*m.num_non_manifold_edges == 0) &&
+           (allow_boundary_edges || *m.num_boundary_edges == 0);
+}
+
+bool TriangleMesh::IsVertexManifold() const {
+    if (!HasVertexPositions() || !HasTriangleIndices() ||
+        GetTriangleIndices().GetLength() == 0) {
+        return true;
+    }
+    const auto m =
+            ComputeTopologyMetrics({TopologyMetric::NonManifoldVertices});
+    return *m.num_non_manifold_vertices == 0;
+}
+
+bool TriangleMesh::IsOrientable() const {
+    if (!HasVertexPositions() || !HasTriangleIndices() ||
+        GetTriangleIndices().GetLength() == 0) {
+        return true;
+    }
+    const auto m = ComputeTopologyMetrics({TopologyMetric::IsOrientable});
+    return *m.is_orientable;
+}
+
+namespace {
+core::Tensor RunSelfIntersectionCheck(const TriangleMesh &mesh,
+                                      bool first_only) {
+    const core::Device device = mesh.GetDevice();
+    if (device.IsCUDA()) {
+        utility::LogError(
+                "IsSelfIntersecting / GetSelfIntersectingTriangles are not yet "
+                "supported on CUDA because RaycastingScene does not support "
+                "CUDA. Call .To(core::Device(\"CPU:0\")) explicitly to run on "
+                "CPU.");
+    }
+    if (!device.IsCPU() && !device.IsSYCL()) {
+        utility::LogError("Unsupported device {}", device.ToString());
+    }
+    if (!mesh.HasVertexPositions() || !mesh.HasTriangleIndices() ||
+        mesh.GetTriangleIndices().GetLength() == 0) {
+        if (first_only) {
+            return core::Tensor::Zeros({1}, core::Int32, device);
+        }
+        const core::Dtype tri_dtype = mesh.HasTriangleIndices()
+                                              ? mesh.GetTriangleIndices().GetDtype()
+                                              : core::Int64;
+        return core::Tensor({0, 2}, tri_dtype, device);
+    }
+
+    core::Tensor verts = mesh.GetVertexPositions().Contiguous();
+    core::Tensor tris = mesh.GetTriangleIndices().Contiguous();
+    core::Tensor edge_rays, edge2corner_offsets, edge2corner_val;
+
+    if (device.IsCPU()) {
+        kernel::trianglemesh::ExtractEdgeRaysCPU(
+                verts, tris, edge_rays, edge2corner_offsets, edge2corner_val);
+    } else {
+#ifdef BUILD_SYCL_MODULE
+        kernel::trianglemesh::ExtractEdgeRaysSYCL(
+                verts, tris, edge_rays, edge2corner_offsets, edge2corner_val);
+#else
+        utility::LogError("Not compiled with SYCL support.");
+#endif
+    }
+
+    if (edge_rays.GetLength() == 0) {
+        return first_only
+                       ? core::Tensor::Zeros({1}, core::Int32, device)
+                       : core::Tensor({0, 2}, tris.GetDtype(), device);
+    }
+
+    RaycastingScene scene(0, device);
+    scene.AddTriangles(mesh);
+    auto hits = scene.ListIntersections(edge_rays);
+    const core::Tensor &ray_ids = hits["ray_ids"];
+    const core::Tensor &primitive_ids = hits["primitive_ids"];
+    const core::Tensor &t_hit = hits["t_hit"];
+
+    if (device.IsCPU()) {
+        return kernel::trianglemesh::FilterSelfIntersectionsCPU(
+                verts, tris, edge2corner_offsets, edge2corner_val, ray_ids,
+                primitive_ids, t_hit, first_only);
+    }
+#ifdef BUILD_SYCL_MODULE
+    return kernel::trianglemesh::FilterSelfIntersectionsSYCL(
+            verts, tris, edge2corner_offsets, edge2corner_val, ray_ids,
+            primitive_ids, t_hit, first_only);
+#else
+    utility::LogError("Not compiled with SYCL support.");
+#endif
+}
+}  // namespace
+
+bool TriangleMesh::IsSelfIntersecting() const {
+    return RunSelfIntersectionCheck(*this, /*first_only=*/true)
+                   .Item<int32_t>() != 0;
+}
+
+core::Tensor TriangleMesh::GetSelfIntersectingTriangles() const {
+    return RunSelfIntersectionCheck(*this, /*first_only=*/false);
+}
+
+bool TriangleMesh::IsWatertight() const {
+    return IsEdgeManifold(false) && IsVertexManifold() && !IsSelfIntersecting();
+}
+
+UVAtlasMetrics TriangleMesh::ComputeUVAtlasMetrics(
+        std::vector<UVAtlasMetric> metrics,
+        size_t tex_size,
+        double area_eps) const {
+    if (!HasTriangleAttr("texture_uvs")) {
+        utility::LogError(
+                "TriangleMesh does not contain 'texture_uvs'. Please compute "
+                "it with ComputeUVAtlas() first.");
+    }
+    const core::Tensor uvs = GetTriangleAttr("texture_uvs").Contiguous();
+    core::AssertTensorShape(uvs, {core::None, 3, 2});
+
+    bool need_num_charts = false, need_util = false, need_overlap = false,
+         need_density = false, need_deg = false;
+    for (UVAtlasMetric m : metrics) {
+        switch (m) {
+            case UVAtlasMetric::NumCharts:
+                need_num_charts = true;
+                break;
+            case UVAtlasMetric::AtlasUtilization:
+                need_util = true;
+                break;
+            case UVAtlasMetric::UVOverlapRatio:
+                need_overlap = true;
+                break;
+            case UVAtlasMetric::TexelDensity:
+                need_density = true;
+                break;
+            case UVAtlasMetric::DegenerateUVFaces:
+                need_deg = true;
+                break;
+            case UVAtlasMetric::All:
+                need_num_charts = need_util = need_overlap = need_density =
+                        need_deg = true;
+                break;
+        }
+    }
+    const bool need_raster = need_util || need_overlap;
+    if ((need_raster || need_density) && tex_size == 0) {
+        utility::LogError("tex_size must be > 0.");
+    }
+
+    kernel::trianglemesh::UVAtlasMetricsResult k_res;
+    if (uvs.GetLength() > 0) {
+        const core::Device device = GetDevice();
+        core::Tensor verts = need_density ? GetVertexPositions().Contiguous()
+                                          : core::Tensor({0, 3}, core::Float32,
+                                                         device);
+        core::Tensor tris = need_density ? GetTriangleIndices().Contiguous()
+                                         : core::Tensor({0, 3}, core::Int32,
+                                                        device);
+        core::Tensor chart_ids =
+                (need_num_charts && HasTriangleAttr("chart_ids"))
+                        ? GetTriangleAttr("chart_ids").Contiguous()
+                        : core::Tensor({0}, core::Int32, device);
+        if (device.IsCPU()) {
+            k_res = kernel::trianglemesh::ComputeUVAtlasMetricsCPU(
+                    verts, tris, uvs, chart_ids, need_num_charts, need_raster,
+                    need_density, need_deg, tex_size, area_eps);
+        } else if (device.IsSYCL()) {
+#ifdef BUILD_SYCL_MODULE
+            k_res = kernel::trianglemesh::ComputeUVAtlasMetricsSYCL(
+                    verts, tris, uvs, chart_ids, need_num_charts, need_raster,
+                    need_density, need_deg, tex_size, area_eps);
+#else
+            utility::LogError("Not compiled with SYCL support.");
+#endif
+        } else if (device.IsCUDA()) {
+#ifdef BUILD_CUDA_MODULE
+            k_res = kernel::trianglemesh::ComputeUVAtlasMetricsCUDA(
+                    verts, tris, uvs, chart_ids, need_num_charts, need_raster,
+                    need_density, need_deg, tex_size, area_eps);
+#else
+            utility::LogError("Not compiled with CUDA support.");
+#endif
+        } else {
+            utility::LogError("Unsupported device {}", device.ToString());
+        }
+    }
+
+    UVAtlasMetrics out;
+    if (need_num_charts) out.num_uv_charts = k_res.num_uv_charts;
+    if (need_util) out.atlas_utilization = k_res.atlas_utilization;
+    if (need_overlap) out.uv_overlap_ratio = k_res.uv_overlap_ratio;
+    if (need_density) {
+        out.texel_density_mean = k_res.texel_density_mean;
+        out.texel_density_cv = k_res.texel_density_cv;
+        out.texel_density_p95_p05_ratio = k_res.texel_density_p95_p05_ratio;
+    }
+    if (need_deg) out.num_degenerate_uv_faces = k_res.num_degenerate_uv_faces;
+    return out;
+}
+
 PointCloud TriangleMesh::SamplePointsUniformly(
         size_t number_of_points, bool use_triangle_normal /*=false*/) {
     if (number_of_points <= 0) {
@@ -2245,21 +2576,57 @@ core::Tensor TriangleMesh::ComputeMetrics(const TriangleMesh &mesh2,
     }
     auto cpu_mesh1 = To(core::Device("CPU:0")),
          cpu_mesh2 = mesh2.To(core::Device("CPU:0"));
-    core::Tensor points1 =
-            cpu_mesh1.SamplePointsUniformly(params.n_sampled_points)
-                    .GetPointPositions();
-    core::Tensor points2 =
-            cpu_mesh2.SamplePointsUniformly(params.n_sampled_points)
-                    .GetPointPositions();
+    const bool need_normals =
+            std::find(metrics.begin(), metrics.end(),
+                      Metric::NormalConsistency) != metrics.end();
 
     RaycastingScene scene1, scene2;
     scene1.AddTriangles(cpu_mesh1);
     scene2.AddTriangles(cpu_mesh2);
 
-    core::Tensor distance21 = scene1.ComputeDistance(points2);
-    core::Tensor distance12 = scene2.ComputeDistance(points1);
+    core::Tensor distance12, distance21, normal_cos12, normal_cos21;
+    if (need_normals) {
+        auto pcd1 = cpu_mesh1.SamplePointsUniformly(
+                params.n_sampled_points, /*use_triangle_normal=*/true);
+        auto pcd2 = cpu_mesh2.SamplePointsUniformly(
+                params.n_sampled_points, /*use_triangle_normal=*/true);
+        core::Tensor points1 = pcd1.GetPointPositions();
+        core::Tensor points2 = pcd2.GetPointPositions();
 
-    return ComputeMetricsCommon(distance12, distance21, metrics, params);
+        auto cp12 = scene2.ComputeClosestPoints(points1);
+        auto cp21 = scene1.ComputeClosestPoints(points2);
+        core::Tensor diff12 =
+                cp12["points"].To(core::Float32) - points1.To(core::Float32);
+        core::Tensor diff21 =
+                cp21["points"].To(core::Float32) - points2.To(core::Float32);
+        distance12 = (diff12 * diff12).Sum({-1}).Sqrt();
+        distance21 = (diff21 * diff21).Sum({-1}).Sqrt();
+
+        auto normalize_rows = [](const core::Tensor &n) {
+            core::Tensor nf = n.To(core::Float32).Contiguous();
+            core::Tensor norms =
+                    (nf * nf).Sum({-1}, true).Sqrt().Clip_(1e-12f, INFINITY);
+            return nf / norms;
+        };
+        core::Tensor n1 = normalize_rows(pcd1.GetPointNormals());
+        core::Tensor n2 = normalize_rows(pcd2.GetPointNormals());
+        core::Tensor nn_n2 = normalize_rows(cp12["primitive_normals"]);
+        core::Tensor nn_n1 = normalize_rows(cp21["primitive_normals"]);
+        normal_cos12 = (n1 * nn_n2).Sum({-1}).Abs();
+        normal_cos21 = (n2 * nn_n1).Sum({-1}).Abs();
+    } else {
+        core::Tensor points1 =
+                cpu_mesh1.SamplePointsUniformly(params.n_sampled_points)
+                        .GetPointPositions();
+        core::Tensor points2 =
+                cpu_mesh2.SamplePointsUniformly(params.n_sampled_points)
+                        .GetPointPositions();
+        distance21 = scene1.ComputeDistance(points2);
+        distance12 = scene2.ComputeDistance(points1);
+    }
+
+    return ComputeMetricsCommon(distance12, distance21, metrics, params,
+                                normal_cos12, normal_cos21);
 }
 
 Image TriangleMesh::ComputeAmbientOcclusion(int tex_width,

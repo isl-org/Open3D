@@ -7,10 +7,13 @@
 
 #include "open3d/t/geometry/TriangleMesh.h"
 
+#include <pybind11/stl.h>
 #include <stdint.h>
 
+#include <optional>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "open3d/core/CUDAUtils.h"
 #include "open3d/t/geometry/LineSet.h"
@@ -23,6 +26,85 @@ namespace t {
 namespace geometry {
 
 void pybind_trianglemesh_declarations(py::module& m) {
+    py::native_enum<TopologyMetric>(
+            m, "TopologyMetric", "enum.Enum",
+            "Selectable topology quality metrics for TriangleMesh.")
+            .value("NonManifoldEdges", TopologyMetric::NonManifoldEdges,
+                   "Edges with more than 2 incident faces.")
+            .value("BoundaryEdges", TopologyMetric::BoundaryEdges,
+                   "Edges with exactly 1 incident face.")
+            .value("NonManifoldVertices", TopologyMetric::NonManifoldVertices,
+                   "Vertices with a non-manifold 1-ring fan.")
+            .value("DegenerateFaces", TopologyMetric::DegenerateFaces,
+                   "Faces with area <= area_eps.")
+            .value("ConnectedComponents", TopologyMetric::ConnectedComponents,
+                   "Edge-connected face components.")
+            .value("FlippedWindingFaces", TopologyMetric::FlippedWindingFaces,
+                   "Count and ratio inconsistent with component majority or "
+                   "ref_face_normals.")
+            .value("IsOrientable", TopologyMetric::IsOrientable,
+                   "Whether all edge-connected components are consistently "
+                   "orientable.")
+            .value("All", TopologyMetric::All, "Compute all topology metrics.")
+            .finalize();
+
+    py::class_<TopologyMetrics>(
+            m, "TopologyMetrics",
+            "Result struct returned by compute_topology_metrics(). Unrequested "
+            "fields remain None.")
+            .def_readonly("num_non_manifold_edges",
+                          &TopologyMetrics::num_non_manifold_edges)
+            .def_readonly("num_boundary_edges",
+                          &TopologyMetrics::num_boundary_edges)
+            .def_readonly("num_non_manifold_vertices",
+                          &TopologyMetrics::num_non_manifold_vertices)
+            .def_readonly("num_degenerate_faces",
+                          &TopologyMetrics::num_degenerate_faces)
+            .def_readonly("num_connected_components",
+                          &TopologyMetrics::num_connected_components)
+            .def_readonly("num_flipped_winding_faces",
+                          &TopologyMetrics::num_flipped_winding_faces)
+            .def_readonly("flipped_winding_ratio",
+                          &TopologyMetrics::flipped_winding_ratio)
+            .def_readonly("is_orientable", &TopologyMetrics::is_orientable)
+            .def("__repr__", &TopologyMetrics::ToString);
+
+    py::native_enum<UVAtlasMetric>(
+            m, "UVAtlasMetric", "enum.Enum",
+            "Selectable UV atlas quality metrics for TriangleMesh.")
+            .value("NumCharts", UVAtlasMetric::NumCharts,
+                   "UV-space connected components (or unique chart_ids if "
+                   "present).")
+            .value("AtlasUtilization", UVAtlasMetric::AtlasUtilization,
+                   "Covered [0, 1]^2 texels divided by tex_size^2 "
+                   "(rasterizes UVs).")
+            .value("UVOverlapRatio", UVAtlasMetric::UVOverlapRatio,
+                   "Overlapping texels divided by covered texels (rasterizes "
+                   "UVs).")
+            .value("TexelDensity", UVAtlasMetric::TexelDensity,
+                   "Mean, CV (std/mean), and p95/p05 ratio of texel density.")
+            .value("DegenerateUVFaces", UVAtlasMetric::DegenerateUVFaces,
+                   "Faces with UV area <= area_eps.")
+            .value("All", UVAtlasMetric::All, "Compute all UV atlas metrics.")
+            .finalize();
+
+    py::class_<UVAtlasMetrics>(
+            m, "UVAtlasMetrics",
+            "Result struct returned by compute_uvatlas_metrics(). Unrequested "
+            "fields remain None.")
+            .def_readonly("num_uv_charts", &UVAtlasMetrics::num_uv_charts)
+            .def_readonly("atlas_utilization",
+                          &UVAtlasMetrics::atlas_utilization)
+            .def_readonly("uv_overlap_ratio", &UVAtlasMetrics::uv_overlap_ratio)
+            .def_readonly("texel_density_mean",
+                          &UVAtlasMetrics::texel_density_mean)
+            .def_readonly("texel_density_cv", &UVAtlasMetrics::texel_density_cv)
+            .def_readonly("texel_density_p95_p05_ratio",
+                          &UVAtlasMetrics::texel_density_p95_p05_ratio)
+            .def_readonly("num_degenerate_uv_faces",
+                          &UVAtlasMetrics::num_degenerate_uv_faces)
+            .def("__repr__", &UVAtlasMetrics::ToString);
+
     py::class_<TriangleMesh, PyGeometry<TriangleMesh>,
                std::shared_ptr<TriangleMesh>, Geometry, DrawableGeometry>
             triangle_mesh(m, "TriangleMesh",
@@ -1210,6 +1292,131 @@ Returns:
                       R"(Returns the list consisting of non-manifold edges.)");
 
     triangle_mesh.def(
+            "compute_topology_metrics",
+            [](const TriangleMesh &self,
+               const std::vector<TopologyMetric> &metrics, double area_eps,
+               const std::optional<core::Tensor> &ref_face_normals) {
+                return self.ComputeTopologyMetrics(
+                        metrics, area_eps,
+                        ref_face_normals.has_value() ? *ref_face_normals
+                                                     : core::Tensor());
+            },
+            "metrics"_a = std::vector<TopologyMetric>{TopologyMetric::All},
+            "area_eps"_a = 1e-14, "ref_face_normals"_a = py::none(),
+            py::call_guard<py::gil_scoped_release>(),
+            R"(Computes requested topology quality metrics lazily on CPU, CUDA, or SYCL.
+
+Only the intermediate structures needed for the requested metrics are built;
+unrequested fields remain ``None``.
+
+Args:
+    metrics (Sequence[open3d.t.geometry.TopologyMetric]): Metrics to compute.
+    area_eps (float): Threshold for degenerate faces (area <= area_eps).
+    ref_face_normals (open3d.core.Tensor, optional): Reference face normals of
+        shape (F, 3) for ``FlippedWindingFaces``.
+
+Returns:
+    open3d.t.geometry.TopologyMetrics: Requested topology metrics.)");
+
+    triangle_mesh.def("is_edge_manifold", &TriangleMesh::IsEdgeManifold,
+                      "allow_boundary_edges"_a = true,
+                      py::call_guard<py::gil_scoped_release>(),
+                      R"(Tests if the mesh is edge-manifold on CPU, CUDA, or SYCL.
+
+Args:
+    allow_boundary_edges (bool): If ``False``, boundary edges (degree 1) are
+        treated as non-manifold.
+
+Returns:
+    bool: True if every edge has <= 2 incident faces (or == 2 if
+    ``allow_boundary_edges`` is ``False``).)");
+
+    triangle_mesh.def("is_vertex_manifold", &TriangleMesh::IsVertexManifold,
+                      py::call_guard<py::gil_scoped_release>(),
+                      R"(Tests if all vertices are vertex-manifold on CPU, CUDA, or SYCL.
+
+Returns:
+    bool: True if every vertex has a manifold 1-ring fan.)");
+
+    triangle_mesh.def("is_orientable", &TriangleMesh::IsOrientable,
+                      py::call_guard<py::gil_scoped_release>(),
+                      R"(Tests if the mesh is consistently orientable on CPU, CUDA, or SYCL.
+
+Returns:
+    bool: True if no edge-connected component contains a winding parity
+    contradiction.)");
+
+    triangle_mesh.def(
+            "is_self_intersecting", &TriangleMesh::IsSelfIntersecting,
+            py::call_guard<py::gil_scoped_release>(),
+            R"(Tests if any pair of non-adjacent triangles intersects.
+
+Uses edge-ray ``RaycastingScene.list_intersections`` broadphase and Möller's
+triangle-triangle intersection test (Möller, "A Fast Triangle-Triangle
+Intersection Test", JGT 2(2), 1997) on CPU and SYCL.
+
+Note:
+    On CUDA, ``RaycastingScene`` is not yet supported and this method raises
+    an error instead of falling back silently. Call ``mesh.to("CPU:0")``
+    explicitly to run on CPU.
+
+Returns:
+    bool: True if the mesh has self-intersecting non-adjacent triangles.)");
+
+    triangle_mesh.def(
+            "get_self_intersecting_triangles",
+            &TriangleMesh::GetSelfIntersectingTriangles,
+            py::call_guard<py::gil_scoped_release>(),
+            R"(Returns sorted, deduplicated pairs of intersecting non-adjacent triangles.
+
+Uses edge-ray ``RaycastingScene.list_intersections`` broadphase and Möller's
+triangle-triangle intersection test (Möller, "A Fast Triangle-Triangle
+Intersection Test", JGT 2(2), 1997) on CPU and SYCL.
+
+Note:
+    On CUDA, ``RaycastingScene`` is not yet supported and this method raises
+    an error instead of falling back silently. Call ``mesh.to("CPU:0")``
+    explicitly to run on CPU.
+
+Returns:
+    open3d.core.Tensor: Tensor of shape (K, 2) with sorted face pairs
+    ``(f0, f1)`` where ``f0 < f1``.)");
+
+    triangle_mesh.def("is_watertight", &TriangleMesh::IsWatertight,
+                      py::call_guard<py::gil_scoped_release>(),
+                      R"(Tests if the mesh is watertight.
+
+Returns ``is_edge_manifold(False) and is_vertex_manifold() and not
+is_self_intersecting()``, short-circuiting on topology checks first.
+
+Note:
+    On CUDA, if topology checks pass, ``is_self_intersecting()`` raises an
+    error instead of falling back silently. Call ``mesh.to("CPU:0")``
+    explicitly to run on CPU.
+
+Returns:
+    bool: True if the mesh is watertight.)");
+
+    triangle_mesh.def(
+            "compute_uvatlas_metrics", &TriangleMesh::ComputeUVAtlasMetrics,
+            "metrics"_a = std::vector<UVAtlasMetric>{UVAtlasMetric::All},
+            "tex_size"_a = 512, "area_eps"_a = 1e-14,
+            py::call_guard<py::gil_scoped_release>(),
+            R"(Computes requested UV atlas quality metrics lazily on CPU, CUDA, or SYCL.
+
+Requires the ``"texture_uvs"`` triangle attribute of shape (N, 3, 2).
+UV rasterization into a ``tex_size x tex_size`` buffer runs only when
+``AtlasUtilization``, ``UVOverlapRatio``, or ``All`` is requested.
+
+Args:
+    metrics (Sequence[open3d.t.geometry.UVAtlasMetric]): Metrics to compute.
+    tex_size (int): Rasterization resolution for utilization and overlap.
+    area_eps (float): Threshold for degenerate UV / world faces.
+
+Returns:
+    open3d.t.geometry.UVAtlasMetrics: Requested UV atlas metrics.)");
+
+    triangle_mesh.def(
             "sample_points_uniformly", &TriangleMesh::SamplePointsUniformly,
             "number_of_points"_a, "use_triangle_normal"_a = false,
             R"(Sample points uniformly from the triangle mesh surface and return as a PointCloud. Normals and colors are interpolated from the triangle mesh. If texture_uvs and albedo are present, these are used to estimate the sampled point color, otherwise vertex colors are used, if present. During sampling, triangle areas are computed and saved in the "areas" attribute.
@@ -1235,8 +1442,12 @@ Example::
                       R"(Compute various metrics between two triangle meshes.
 
 This uses ray casting for distance computations between a sampled point cloud
-and a triangle mesh.  Currently, Chamfer distance, Hausdorff distance  and
-F-Score `[Knapitsch2017] <../tutorial/reference.html#Knapitsch2017>`_ are supported.
+and a triangle mesh. Currently, Chamfer distance, Hausdorff distance,
+F-Score `[Knapitsch2017] <../tutorial/reference.html#Knapitsch2017>`_, and
+Normal Consistency (Mescheder et al., "Occupancy Networks: Learning 3D
+Reconstruction in Function Space", CVPR 2019) are supported. Optional
+``params.percentiles`` values in ``(0, 100]`` append percentile metrics after
+the base value for ``ChamferDistance`` and ``HausdorffDistance``.
 The Chamfer distance is the sum of the mean distance to the nearest neighbor from
 the sampled surface points of the first mesh to the second mesh and vice versa.
 The F-Score at the fixed threshold radius is the harmonic mean of the Precision

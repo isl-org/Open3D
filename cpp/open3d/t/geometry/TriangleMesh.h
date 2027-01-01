@@ -10,8 +10,10 @@
 #include <cmath>
 #include <limits>
 #include <list>
+#include <optional>
 #include <type_traits>
 #include <unordered_map>
+#include <vector>
 
 #include "open3d/core/Tensor.h"
 #include "open3d/core/TensorCheck.h"
@@ -29,6 +31,67 @@ namespace geometry {
 class LineSet;
 class PointCloud;
 class RaycastingScene;
+
+/// \enum TopologyMetric
+/// \brief Selectable topology quality metrics for TriangleMesh.
+enum class TopologyMetric {
+    NonManifoldEdges,     ///< Edges with > 2 incident faces
+    BoundaryEdges,        ///< Edges with == 1 incident face
+    NonManifoldVertices,  ///< Vertices with non-manifold fan
+    DegenerateFaces,      ///< Faces with area <= area_eps
+    ConnectedComponents,  ///< Edge-connected face components
+    FlippedWindingFaces,  ///< Count & ratio inconsistent with component
+                          ///< majority / ref_face_normals
+    IsOrientable,         ///< Whether all edge-connected components are
+                          ///< consistently orientable
+    All                   ///< Compute all topology metrics
+};
+
+/// \struct TopologyMetrics
+/// \brief Result struct returned by TriangleMesh::ComputeTopologyMetrics().
+/// Unrequested fields remain std::nullopt.
+struct TopologyMetrics {
+    std::optional<int64_t> num_non_manifold_edges;
+    std::optional<int64_t> num_boundary_edges;
+    std::optional<int64_t> num_non_manifold_vertices;
+    std::optional<int64_t> num_degenerate_faces;
+    std::optional<int64_t> num_connected_components;
+    std::optional<int64_t> num_flipped_winding_faces;
+    std::optional<double> flipped_winding_ratio;
+    std::optional<bool> is_orientable;
+
+    std::string ToString() const;
+};
+
+/// \enum UVAtlasMetric
+/// \brief Selectable UV atlas quality metrics for TriangleMesh.
+enum class UVAtlasMetric {
+    NumCharts,          ///< UV-space connected components (or unique chart_ids
+                        ///< if present)
+    AtlasUtilization,   ///< Covered [0, 1]^2 texels / tex_size^2 (rasterizes
+                        ///< UVs)
+    UVOverlapRatio,     ///< Overlapping texels / covered texels (rasterizes
+                        ///< UVs)
+    TexelDensity,       ///< Mean, CV (std/mean), and p95/p05 ratio of texel
+                        ///< density
+    DegenerateUVFaces,  ///< Faces with UV area <= area_eps
+    All                 ///< Compute all UV atlas metrics
+};
+
+/// \struct UVAtlasMetrics
+/// \brief Result struct returned by TriangleMesh::ComputeUVAtlasMetrics().
+/// Unrequested fields remain std::nullopt.
+struct UVAtlasMetrics {
+    std::optional<int64_t> num_uv_charts;
+    std::optional<double> atlas_utilization;
+    std::optional<double> uv_overlap_ratio;
+    std::optional<double> texel_density_mean;
+    std::optional<double> texel_density_cv;
+    std::optional<double> texel_density_p95_p05_ratio;
+    std::optional<int64_t> num_degenerate_uv_faces;
+
+    std::string ToString() const;
+};
 
 /// \class TriangleMesh
 /// \brief A triangle mesh contains vertices and triangles.
@@ -1149,6 +1212,81 @@ public:
     /// If mesh is empty or has no triangles, returns an empty tensor.
     core::Tensor GetNonManifoldEdges(bool allow_boundary_edges = true) const;
 
+    /// Computes requested mesh topology quality metrics lazily on CPU, CUDA, or
+    /// SYCL. Only the intermediate structures needed for the requested metrics
+    /// are constructed; unrequested optional fields remain std::nullopt.
+    ///
+    /// \param metrics List of TopologyMetric flags to compute.
+    /// \param area_eps Threshold for degenerate faces (area <= area_eps).
+    /// \param ref_face_normals Optional reference face normals of shape {F, 3}
+    /// for FlippedWindingFaces. When omitted, flips are counted against each
+    /// connected component's majority winding parity.
+    TopologyMetrics ComputeTopologyMetrics(
+            std::vector<TopologyMetric> metrics = {TopologyMetric::All},
+            double area_eps = 1e-14,
+            const core::Tensor &ref_face_normals = core::Tensor()) const;
+
+    /// Returns true if every edge has at most 2 incident faces (and exactly 2
+    /// when \p allow_boundary_edges is false). Implemented via
+    /// ComputeTopologyMetrics() on CPU, CUDA, and SYCL.
+    bool IsEdgeManifold(bool allow_boundary_edges = true) const;
+
+    /// Returns true if every vertex has a manifold 1-ring fan (no incident
+    /// non-manifold edges and all incident faces form a single edge-connected
+    /// component around the vertex). Implemented via ComputeTopologyMetrics()
+    /// on CPU, CUDA, and SYCL.
+    bool IsVertexManifold() const;
+
+    /// Returns true if every edge-connected component is consistently
+    /// orientable (no parity contradiction along manifold edges). Implemented
+    /// via ComputeTopologyMetrics() on CPU, CUDA, and SYCL.
+    bool IsOrientable() const;
+
+    /// Returns true if any pair of non-adjacent triangles (sharing no vertex
+    /// index) intersects. Uses edge-ray RaycastingScene::ListIntersections
+    /// broadphase and Möller's triangle-triangle intersection test (Möller,
+    /// "A Fast Triangle-Triangle Intersection Test", JGT 2(2), 1997) on CPU and
+    /// SYCL.
+    ///
+    /// \note On CUDA, RaycastingScene is not yet supported and this method
+    /// raises an error rather than falling back silently; call
+    /// `.To(core::Device("CPU:0"))` explicitly to run on CPU.
+    bool IsSelfIntersecting() const;
+
+    /// Returns sorted, deduplicated pairs {f0, f1} (f0 < f1) of intersecting
+    /// non-adjacent triangles as a tensor of shape {K, 2} matching the
+    /// triangle index dtype. Uses edge-ray RaycastingScene::ListIntersections
+    /// broadphase and Möller's triangle-triangle intersection test (Möller,
+    /// "A Fast Triangle-Triangle Intersection Test", JGT 2(2), 1997) on CPU and
+    /// SYCL.
+    ///
+    /// \note On CUDA, RaycastingScene is not yet supported and this method
+    /// raises an error rather than falling back silently; call
+    /// `.To(core::Device("CPU:0"))` explicitly to run on CPU.
+    core::Tensor GetSelfIntersectingTriangles() const;
+
+    /// Returns true if the mesh is watertight: closed edge-manifold,
+    /// vertex-manifold, and not self-intersecting. Cheap topology checks run
+    /// first and short-circuit before IsSelfIntersecting().
+    ///
+    /// \note On CUDA, if the mesh passes topology checks, IsSelfIntersecting()
+    /// raises an error rather than falling back silently; call
+    /// `.To(core::Device("CPU:0"))` explicitly to run on CPU.
+    bool IsWatertight() const;
+
+    /// Computes requested UV atlas quality metrics lazily on CPU, CUDA, or
+    /// SYCL. Requires the "texture_uvs" triangle attribute of shape {N, 3, 2}.
+    /// UV rasterization (into a tex_size x tex_size buffer) runs only when
+    /// AtlasUtilization, UVOverlapRatio, or All is requested.
+    ///
+    /// \param metrics List of UVAtlasMetric flags to compute.
+    /// \param tex_size Rasterization resolution for utilization and overlap.
+    /// \param area_eps Threshold for degenerate UV / world faces.
+    UVAtlasMetrics ComputeUVAtlasMetrics(
+            std::vector<UVAtlasMetric> metrics = {UVAtlasMetric::All},
+            size_t tex_size = 512,
+            double area_eps = 1e-14) const;
+
     /// Sample points uniformly from the triangle mesh surface and return as a
     /// PointCloud. Normals and colors are interpolated from the triangle mesh.
     /// If texture_uvs and albedo are present, these are used to estimate the
@@ -1163,10 +1301,11 @@ public:
 
     /// Compute various metrics between two triangle meshes. This uses ray
     /// casting for distance computations between a sampled point cloud and a
-    /// triangle mesh. Currently, Chamfer distance, Hausdorff distance  and
-    /// F-Score <a
-    /// href="../tutorial/reference.html#Knapitsch2017">[[Knapitsch2017]]</a>
-    /// are supported. The Chamfer distance is the sum of the mean distance to
+    /// triangle mesh. Currently, Chamfer distance, Hausdorff distance, F-Score
+    /// <a href="../tutorial/reference.html#Knapitsch2017">[[Knapitsch2017]]</a>,
+    /// and Normal Consistency (Mescheder et al., "Occupancy Networks: Learning
+    /// 3D Reconstruction in Function Space", CVPR 2019) are supported. The
+    /// Chamfer distance is the sum of the mean distance to
     /// the nearest neighbor from the sampled surface points of the first mesh
     /// to the second mesh and vice versa. The F-Score at a fixed threshold
     /// radius is the harmonic mean of the Precision and Recall. Recall is the

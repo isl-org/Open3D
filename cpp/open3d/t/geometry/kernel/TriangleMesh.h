@@ -15,6 +15,27 @@ namespace geometry {
 namespace kernel {
 namespace trianglemesh {
 
+struct TopologyMetricsResult {
+    int64_t num_non_manifold_edges = 0;
+    int64_t num_boundary_edges = 0;
+    int64_t num_non_manifold_vertices = 0;
+    int64_t num_degenerate_faces = 0;
+    int64_t num_connected_components = 0;
+    int64_t num_flipped_winding_faces = 0;
+    double flipped_winding_ratio = 0.0;
+    bool is_orientable = true;
+};
+
+struct UVAtlasMetricsResult {
+    int64_t num_uv_charts = 0;
+    double atlas_utilization = 0.0;
+    double uv_overlap_ratio = 0.0;
+    double texel_density_mean = 0.0;
+    double texel_density_cv = 0.0;
+    double texel_density_p95_p05_ratio = 0.0;
+    int64_t num_degenerate_uv_faces = 0;
+};
+
 void NormalizeNormalsCPU(core::Tensor& normals);
 
 void ComputeTriangleNormalsCPU(const core::Tensor& vertices,
@@ -90,6 +111,46 @@ int ComputeChartsCPU(const core::Tensor& vertices,
                      double perimeter_area_ratio_weight,
                      core::Tensor& chart_ids);
 
+TopologyMetricsResult ComputeTopologyMetricsCPU(
+        const core::Tensor& vertices,
+        const core::Tensor& triangles,
+        bool need_non_manifold_edges,
+        bool need_boundary_edges,
+        bool need_non_manifold_vertices,
+        bool need_degenerate_faces,
+        bool need_connected_components,
+        bool need_flipped_winding_faces,
+        bool need_is_orientable,
+        double area_eps,
+        const core::Tensor& ref_face_normals);
+
+void ExtractEdgeRaysCPU(const core::Tensor& vertices,
+                        const core::Tensor& triangles,
+                        core::Tensor& edge_rays,
+                        core::Tensor& edge2corner_offsets,
+                        core::Tensor& edge2corner_val);
+
+core::Tensor FilterSelfIntersectionsCPU(const core::Tensor& vertices,
+                                        const core::Tensor& triangles,
+                                        const core::Tensor& edge2corner_offsets,
+                                        const core::Tensor& edge2corner_val,
+                                        const core::Tensor& ray_ids,
+                                        const core::Tensor& primitive_ids,
+                                        const core::Tensor& t_hit,
+                                        bool first_only);
+
+UVAtlasMetricsResult ComputeUVAtlasMetricsCPU(
+        const core::Tensor& vertices,
+        const core::Tensor& triangles,
+        const core::Tensor& texture_uvs,
+        const core::Tensor& chart_ids,
+        bool need_num_charts,
+        bool need_raster,
+        bool need_texel_density,
+        bool need_degenerate_uv_faces,
+        size_t tex_size,
+        double area_eps);
+
 #ifdef BUILD_SYCL_MODULE
 void NormalizeNormalsSYCL(core::Tensor& normals);
 
@@ -154,6 +215,47 @@ int ComputeChartsSYCL(const core::Tensor& vertices,
                       double area_penalty_weight,
                       double perimeter_area_ratio_weight,
                       core::Tensor& chart_ids);
+
+TopologyMetricsResult ComputeTopologyMetricsSYCL(
+        const core::Tensor& vertices,
+        const core::Tensor& triangles,
+        bool need_non_manifold_edges,
+        bool need_boundary_edges,
+        bool need_non_manifold_vertices,
+        bool need_degenerate_faces,
+        bool need_connected_components,
+        bool need_flipped_winding_faces,
+        bool need_is_orientable,
+        double area_eps,
+        const core::Tensor& ref_face_normals);
+
+void ExtractEdgeRaysSYCL(const core::Tensor& vertices,
+                         const core::Tensor& triangles,
+                         core::Tensor& edge_rays,
+                         core::Tensor& edge2corner_offsets,
+                         core::Tensor& edge2corner_val);
+
+core::Tensor FilterSelfIntersectionsSYCL(
+        const core::Tensor& vertices,
+        const core::Tensor& triangles,
+        const core::Tensor& edge2corner_offsets,
+        const core::Tensor& edge2corner_val,
+        const core::Tensor& ray_ids,
+        const core::Tensor& primitive_ids,
+        const core::Tensor& t_hit,
+        bool first_only);
+
+UVAtlasMetricsResult ComputeUVAtlasMetricsSYCL(
+        const core::Tensor& vertices,
+        const core::Tensor& triangles,
+        const core::Tensor& texture_uvs,
+        const core::Tensor& chart_ids,
+        bool need_num_charts,
+        bool need_raster,
+        bool need_texel_density,
+        bool need_degenerate_uv_faces,
+        size_t tex_size,
+        double area_eps);
 #endif
 
 #ifdef BUILD_CUDA_MODULE
@@ -220,6 +322,47 @@ int ComputeChartsCUDA(const core::Tensor& vertices,
                       double area_penalty_weight,
                       double perimeter_area_ratio_weight,
                       core::Tensor& chart_ids);
+
+TopologyMetricsResult ComputeTopologyMetricsCUDA(
+        const core::Tensor& vertices,
+        const core::Tensor& triangles,
+        bool need_non_manifold_edges,
+        bool need_boundary_edges,
+        bool need_non_manifold_vertices,
+        bool need_degenerate_faces,
+        bool need_connected_components,
+        bool need_flipped_winding_faces,
+        bool need_is_orientable,
+        double area_eps,
+        const core::Tensor& ref_face_normals);
+
+void ExtractEdgeRaysCUDA(const core::Tensor& vertices,
+                         const core::Tensor& triangles,
+                         core::Tensor& edge_rays,
+                         core::Tensor& edge2corner_offsets,
+                         core::Tensor& edge2corner_val);
+
+core::Tensor FilterSelfIntersectionsCUDA(
+        const core::Tensor& vertices,
+        const core::Tensor& triangles,
+        const core::Tensor& edge2corner_offsets,
+        const core::Tensor& edge2corner_val,
+        const core::Tensor& ray_ids,
+        const core::Tensor& primitive_ids,
+        const core::Tensor& t_hit,
+        bool first_only);
+
+UVAtlasMetricsResult ComputeUVAtlasMetricsCUDA(
+        const core::Tensor& vertices,
+        const core::Tensor& triangles,
+        const core::Tensor& texture_uvs,
+        const core::Tensor& chart_ids,
+        bool need_num_charts,
+        bool need_raster,
+        bool need_texel_density,
+        bool need_degenerate_uv_faces,
+        size_t tex_size,
+        double area_eps);
 #endif
 
 }  // namespace trianglemesh

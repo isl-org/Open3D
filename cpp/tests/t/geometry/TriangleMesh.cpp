@@ -1965,5 +1965,228 @@ TEST_P(TriangleMeshPermuteDevices, ComputeVertexNormalsCreaseAngle) {
     EXPECT_EQ(box2.GetVertexPositions().GetLength(), 8);
 }
 
+TEST_P(TriangleMeshPermuteDevices, ComputeTopologyMetricsAndWrappers) {
+    core::Device device = GetParam();
+
+    // Closed cube: manifold, orientable, 1 component, 0 boundary, 0 flipped.
+    auto box = t::geometry::TriangleMesh::CreateBox(1.0, 1.0, 1.0,
+                                                    core::Float32, core::Int32,
+                                                    device);
+    auto m_all = box.ComputeTopologyMetrics();
+    ASSERT_TRUE(m_all.num_non_manifold_edges.has_value());
+    ASSERT_TRUE(m_all.num_boundary_edges.has_value());
+    ASSERT_TRUE(m_all.num_non_manifold_vertices.has_value());
+    ASSERT_TRUE(m_all.num_degenerate_faces.has_value());
+    ASSERT_TRUE(m_all.num_connected_components.has_value());
+    ASSERT_TRUE(m_all.num_flipped_winding_faces.has_value());
+    ASSERT_TRUE(m_all.flipped_winding_ratio.has_value());
+    ASSERT_TRUE(m_all.is_orientable.has_value());
+    EXPECT_EQ(*m_all.num_non_manifold_edges, 0);
+    EXPECT_EQ(*m_all.num_boundary_edges, 0);
+    EXPECT_EQ(*m_all.num_non_manifold_vertices, 0);
+    EXPECT_EQ(*m_all.num_degenerate_faces, 0);
+    EXPECT_EQ(*m_all.num_connected_components, 1);
+    EXPECT_EQ(*m_all.num_flipped_winding_faces, 0);
+    EXPECT_DOUBLE_EQ(*m_all.flipped_winding_ratio, 0.0);
+    EXPECT_TRUE(*m_all.is_orientable);
+    EXPECT_TRUE(box.IsEdgeManifold(false));
+    EXPECT_TRUE(box.IsVertexManifold());
+    EXPECT_TRUE(box.IsOrientable());
+
+    // Partial/lazy request: unrequested fields remain std::nullopt.
+    auto m_deg = box.ComputeTopologyMetrics(
+            {t::geometry::TopologyMetric::DegenerateFaces});
+    ASSERT_TRUE(m_deg.num_degenerate_faces.has_value());
+    EXPECT_EQ(*m_deg.num_degenerate_faces, 0);
+    EXPECT_FALSE(m_deg.num_non_manifold_edges.has_value());
+    EXPECT_FALSE(m_deg.num_boundary_edges.has_value());
+    EXPECT_FALSE(m_deg.num_non_manifold_vertices.has_value());
+    EXPECT_FALSE(m_deg.num_connected_components.has_value());
+    EXPECT_FALSE(m_deg.num_flipped_winding_faces.has_value());
+    EXPECT_FALSE(m_deg.flipped_winding_ratio.has_value());
+    EXPECT_FALSE(m_deg.is_orientable.has_value());
+
+    // Flip 1 face on box -> flipped count == 1.
+    auto tris_cpu = box.GetTriangleIndices().To(core::Device()).Contiguous();
+    int32_t* tp = tris_cpu.GetDataPtr<int32_t>();
+    std::swap(tp[1], tp[2]);
+    t::geometry::TriangleMesh flipped(box.GetVertexPositions(),
+                                      tris_cpu.To(device));
+    auto m_flip = flipped.ComputeTopologyMetrics(
+            {t::geometry::TopologyMetric::FlippedWindingFaces});
+    ASSERT_TRUE(m_flip.num_flipped_winding_faces.has_value());
+    EXPECT_EQ(*m_flip.num_flipped_winding_faces, 1);
+    EXPECT_NEAR(*m_flip.flipped_winding_ratio, 1.0 / 12.0, 1e-6);
+
+    // Open plane (2 triangles): 4 boundary edges.
+    core::Tensor plane_v(
+            std::vector<float>{0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0}, {4, 3},
+            core::Float32, device);
+    core::Tensor plane_t(std::vector<int32_t>{0, 1, 2, 0, 2, 3}, {2, 3},
+                         core::Int32, device);
+    t::geometry::TriangleMesh plane(plane_v, plane_t);
+    auto m_plane = plane.ComputeTopologyMetrics(
+            {t::geometry::TopologyMetric::BoundaryEdges});
+    EXPECT_EQ(*m_plane.num_boundary_edges, 4);
+    EXPECT_TRUE(plane.IsEdgeManifold(true));
+    EXPECT_FALSE(plane.IsEdgeManifold(false));
+    EXPECT_TRUE(plane.IsVertexManifold());
+
+    // Mobius strip: non-orientable.
+    auto mobius = t::geometry::TriangleMesh::CreateMobius(
+            20, 4, 1, 1.0, 1.0, 1.0, 1.0, core::Float32, core::Int32, device);
+    EXPECT_FALSE(mobius.IsOrientable());
+
+    // Non-manifold 3-face edge.
+    core::Tensor nm_v(
+            std::vector<float>{0, 0, 0, 1, 0, 0, 0, 1, 0, 0, -1, 0, 0, 0, 1},
+            {5, 3}, core::Float32, device);
+    core::Tensor nm_t(std::vector<int32_t>{0, 1, 2, 1, 0, 3, 0, 1, 4}, {3, 3},
+                      core::Int32, device);
+    t::geometry::TriangleMesh nm_mesh(nm_v, nm_t);
+    EXPECT_FALSE(nm_mesh.IsEdgeManifold(true));
+    auto m_nm = nm_mesh.ComputeTopologyMetrics(
+            {t::geometry::TopologyMetric::NonManifoldEdges});
+    EXPECT_EQ(*m_nm.num_non_manifold_edges, 1);
+
+    // Bowtie vertex (2 triangles sharing only vertex 0).
+    core::Tensor bt_v(
+            std::vector<float>{0, 0, 0, 1, 0, 0, 0, 1, 0, -1, 0, 0, 0, -1, 0},
+            {5, 3}, core::Float32, device);
+    core::Tensor bt_t(std::vector<int32_t>{0, 1, 2, 0, 3, 4}, {2, 3},
+                      core::Int32, device);
+    t::geometry::TriangleMesh bt_mesh(bt_v, bt_t);
+    EXPECT_TRUE(bt_mesh.IsEdgeManifold(true));
+    EXPECT_FALSE(bt_mesh.IsVertexManifold());
+    auto m_bt = bt_mesh.ComputeTopologyMetrics(
+            {t::geometry::TopologyMetric::NonManifoldVertices});
+    EXPECT_EQ(*m_bt.num_non_manifold_vertices, 1);
+}
+
+TEST_P(TriangleMeshPermuteDevices, SelfIntersectingAndWatertight) {
+    core::Device device = GetParam();
+    if (device.IsCUDA()) {
+        auto box = t::geometry::TriangleMesh::CreateBox(
+                1.0, 1.0, 1.0, core::Float32, core::Int32, device);
+        EXPECT_ANY_THROW(box.IsSelfIntersecting());
+        EXPECT_ANY_THROW(box.GetSelfIntersectingTriangles());
+        EXPECT_ANY_THROW(box.IsWatertight());
+        return;
+    }
+
+    // Closed cube: not self-intersecting, watertight.
+    auto box = t::geometry::TriangleMesh::CreateBox(1.0, 1.0, 1.0,
+                                                    core::Float32, core::Int32,
+                                                    device);
+    EXPECT_FALSE(box.IsSelfIntersecting());
+    EXPECT_EQ(box.GetSelfIntersectingTriangles().GetLength(), 0);
+    EXPECT_TRUE(box.IsWatertight());
+
+    // Touching-only open quad (2 adjacent triangles sharing an edge).
+    core::Tensor touch_v(
+            std::vector<float>{0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0}, {4, 3},
+            core::Float32, device);
+    core::Tensor touch_t(std::vector<int32_t>{0, 1, 2, 0, 2, 3}, {2, 3},
+                         core::Int32, device);
+    t::geometry::TriangleMesh touch_mesh(touch_v, touch_t);
+    EXPECT_FALSE(touch_mesh.IsSelfIntersecting());
+    EXPECT_FALSE(touch_mesh.IsWatertight());
+
+    // Crossing quad pair (no shared vertices, intersects cleanly).
+    core::Tensor cross_v(std::vector<float>{-1, -1, 0, 1, -1, 0, 1, 1, 0,
+                                            -1, 1, 0, -1, 0, -1, 1, 0, -1,
+                                            1, 0, 1, -1, 0, 1},
+                         {8, 3}, core::Float32, device);
+    core::Tensor cross_t(
+            std::vector<int32_t>{0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7}, {4, 3},
+            core::Int32, device);
+    t::geometry::TriangleMesh cross_mesh(cross_v, cross_t);
+    EXPECT_TRUE(cross_mesh.IsSelfIntersecting());
+    auto pairs = cross_mesh.GetSelfIntersectingTriangles();
+    EXPECT_EQ(pairs.GetShape(1), 2);
+    EXPECT_GT(pairs.GetShape(0), 0);
+    EXPECT_FALSE(cross_mesh.IsWatertight());
+}
+
+TEST_P(TriangleMeshPermuteDevices, ComputeUVAtlasMetrics) {
+    core::Device device = GetParam();
+
+    // Non-overlapping unit quad split along diagonal (top-left rule avoids
+    // false overlap on diagonal texel centers).
+    core::Tensor qv(std::vector<float>{0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0},
+                    {4, 3}, core::Float32, device);
+    core::Tensor qt(std::vector<int32_t>{0, 1, 2, 0, 2, 3}, {2, 3},
+                    core::Int32, device);
+    core::Tensor quv(std::vector<float>{0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1},
+                     {2, 3, 2}, core::Float32, device);
+    t::geometry::TriangleMesh quad(qv, qt);
+    EXPECT_ANY_THROW(quad.ComputeUVAtlasMetrics());
+    quad.SetTriangleAttr("texture_uvs", quv);
+
+    auto m_all = quad.ComputeUVAtlasMetrics(
+            {t::geometry::UVAtlasMetric::All}, 64);
+    ASSERT_TRUE(m_all.num_uv_charts.has_value());
+    ASSERT_TRUE(m_all.atlas_utilization.has_value());
+    ASSERT_TRUE(m_all.uv_overlap_ratio.has_value());
+    ASSERT_TRUE(m_all.texel_density_mean.has_value());
+    ASSERT_TRUE(m_all.texel_density_cv.has_value());
+    ASSERT_TRUE(m_all.texel_density_p95_p05_ratio.has_value());
+    ASSERT_TRUE(m_all.num_degenerate_uv_faces.has_value());
+    EXPECT_EQ(*m_all.num_uv_charts, 1);
+    EXPECT_NEAR(*m_all.atlas_utilization, 1.0, 1e-4);
+    EXPECT_NEAR(*m_all.uv_overlap_ratio, 0.0, 1e-6);
+    EXPECT_NEAR(*m_all.texel_density_mean, 64.0, 1e-3);
+    EXPECT_NEAR(*m_all.texel_density_cv, 0.0, 1e-4);
+    EXPECT_NEAR(*m_all.texel_density_p95_p05_ratio, 1.0, 1e-4);
+    EXPECT_EQ(*m_all.num_degenerate_uv_faces, 0);
+
+    // Partial request skips rasterization fields.
+    auto m_lazy = quad.ComputeUVAtlasMetrics(
+            {t::geometry::UVAtlasMetric::NumCharts,
+             t::geometry::UVAtlasMetric::TexelDensity},
+            64);
+    EXPECT_TRUE(m_lazy.num_uv_charts.has_value());
+    EXPECT_TRUE(m_lazy.texel_density_mean.has_value());
+    EXPECT_FALSE(m_lazy.atlas_utilization.has_value());
+    EXPECT_FALSE(m_lazy.uv_overlap_ratio.has_value());
+    EXPECT_FALSE(m_lazy.num_degenerate_uv_faces.has_value());
+
+    // Overlapping offset UV triangles -> overlap ratio > 0, 2 charts.
+    core::Tensor ov_v(std::vector<float>{0, 0, 0, 1, 0, 0, 0, 1, 0,
+                                         2, 0, 0, 3, 0, 0, 2, 1, 0},
+                      {6, 3}, core::Float32, device);
+    core::Tensor ov_t(std::vector<int32_t>{0, 1, 2, 3, 4, 5}, {2, 3},
+                      core::Int32, device);
+    core::Tensor ov_uv(
+            std::vector<float>{0, 0, 1, 0, 0, 1, 0.1f, 0.1f, 0.9f, 0.1f, 0.1f,
+                               0.9f},
+            {2, 3, 2}, core::Float32, device);
+    t::geometry::TriangleMesh overlap(ov_v, ov_t);
+    overlap.SetTriangleAttr("texture_uvs", ov_uv);
+    auto m_ov = overlap.ComputeUVAtlasMetrics(
+            {t::geometry::UVAtlasMetric::All}, 64);
+    EXPECT_GT(*m_ov.uv_overlap_ratio, 0.5);
+    EXPECT_EQ(*m_ov.num_uv_charts, 2);
+}
+
+TEST(TriangleMeshMetrics, NormalConsistencyAndPercentiles) {
+    auto box1 = t::geometry::TriangleMesh::CreateBox();
+    auto box2 = t::geometry::TriangleMesh::CreateBox();
+    t::geometry::MetricParameters params;
+    params.n_sampled_points = 5000;
+    params.percentiles = {95.0f, 99.0f};
+    auto m = box1.ComputeMetrics(
+            box2,
+            {t::geometry::Metric::ChamferDistance,
+             t::geometry::Metric::HausdorffDistance,
+             t::geometry::Metric::NormalConsistency},
+            params);
+    ASSERT_EQ(m.GetLength(), 7);
+    auto v = m.ToFlatVector<float>();
+    EXPECT_NEAR(v[0], 0.0f, 1e-3f);  // CD mean
+    EXPECT_NEAR(v[3], 0.0f, 1e-3f);  // HD max
+    EXPECT_NEAR(v[6], 1.0f, 1e-2f);  // NC == 1.0 on identical boxes
+}
+
 }  // namespace tests
 }  // namespace open3d

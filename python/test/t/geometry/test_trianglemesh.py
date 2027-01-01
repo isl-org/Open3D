@@ -1432,3 +1432,44 @@ def test_metrics():
 
     np.testing.assert_allclose(metrics.cpu().numpy(), (0.1, 0.17, 50, 100),
                                rtol=0.05)
+
+
+def test_metrics_extended():
+    from open3d.t.geometry import (TriangleMesh, Metric, MetricParameters,
+                                   TopologyMetric, UVAtlasMetric)
+
+    box1 = TriangleMesh.create_box()
+    box2 = TriangleMesh.create_box()
+    params = MetricParameters(n_sampled_points=5000, percentiles=(95.0, 99.0))
+    m = box1.compute_metrics(
+        box2,
+        (Metric.ChamferDistance, Metric.HausdorffDistance,
+         Metric.NormalConsistency), params)
+    vals = m.cpu().numpy()
+    assert vals.shape == (7,)
+    np.testing.assert_allclose(vals[6], 1.0, atol=1e-2)
+
+    tm = box1.compute_topology_metrics([TopologyMetric.ConnectedComponents])
+    assert tm.num_connected_components == 1
+    assert tm.num_non_manifold_edges is None
+    assert box1.is_edge_manifold(False)
+    assert box1.is_vertex_manifold()
+    assert box1.is_orientable()
+    assert not box1.is_self_intersecting()
+    assert box1.get_self_intersecting_triangles().shape == (0, 2)
+    assert box1.is_watertight()
+
+    mobius = TriangleMesh.create_mobius(length_split=20, width_split=4)
+    assert not mobius.is_orientable()
+
+    qv = o3c.Tensor([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], o3c.float32)
+    qt = o3c.Tensor([[0, 1, 2], [0, 2, 3]], o3c.int32)
+    quv = o3c.Tensor([[[0, 0], [1, 0], [1, 1]], [[0, 0], [1, 1], [0, 1]]],
+                     o3c.float32)
+    quad = TriangleMesh(qv, qt)
+    quad.triangle.texture_uvs = quv
+    uvm = quad.compute_uvatlas_metrics([UVAtlasMetric.All], tex_size=64)
+    assert uvm.num_uv_charts == 1
+    np.testing.assert_allclose(uvm.atlas_utilization, 1.0, atol=1e-4)
+    np.testing.assert_allclose(uvm.uv_overlap_ratio, 0.0, atol=1e-6)
+    assert uvm.num_degenerate_uv_faces == 0

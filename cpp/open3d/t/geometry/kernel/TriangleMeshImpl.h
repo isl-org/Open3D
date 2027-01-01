@@ -2328,6 +2328,1325 @@ inline void ComputeVertexNormalsCreaseImpl(
             (vert_dtype == core::Float64) ? vn_f64 : vn_f64.To(vert_dtype);
 }
 
+// ============================================================================
+// Topology metrics, self-intersection (Möller, JGT 1997), and UV atlas metrics
+// ============================================================================
+
+OPEN3D_HOST_DEVICE inline double DevAbs(double x) { return x < 0.0 ? -x : x; }
+
+OPEN3D_HOST_DEVICE inline int32_t DevRoundClampedI32(double x) {
+    if (x >= 1e9) return 1000000000;
+    if (x <= -1e9) return -1000000000;
+    return static_cast<int32_t>(floor(x + 0.5));
+}
+
+OPEN3D_HOST_DEVICE inline uint64_t DoubleToOrderedU64NonNeg(double x) {
+    if (x < 0.0) x = 0.0;
+#if defined(__CUDA_ARCH__)
+    return static_cast<uint64_t>(__double_as_longlong(x));
+#elif defined(SYCL_LANGUAGE_VERSION)
+    return sycl::bit_cast<uint64_t>(x);
+#else
+    uint64_t bits;
+    std::memcpy(&bits, &x, sizeof(double));
+    return bits;
+#endif
+}
+
+inline double OrderedU64NonNegToDouble(uint64_t bits) {
+    double d;
+    std::memcpy(&d, &bits, sizeof(double));
+    return d;
+}
+
+OPEN3D_HOST_DEVICE inline uint64_t HashUVEdge(int32_t qu0,
+                                              int32_t qv0,
+                                              int32_t qu1,
+                                              int32_t qv1) {
+    uint64_t h = SplitMix64(static_cast<uint64_t>(static_cast<uint32_t>(qu0)));
+    h = SplitMix64(h ^ static_cast<uint64_t>(static_cast<uint32_t>(qv0)));
+    h = SplitMix64(h ^ static_cast<uint64_t>(static_cast<uint32_t>(qu1)));
+    h = SplitMix64(h ^ static_cast<uint64_t>(static_cast<uint32_t>(qv1)));
+    return h;
+}
+
+OPEN3D_HOST_DEVICE inline void Cross3d(double out[3],
+                                       const double a[3],
+                                       const double b[3]) {
+    out[0] = a[1] * b[2] - a[2] * b[1];
+    out[1] = a[2] * b[0] - a[0] * b[2];
+    out[2] = a[0] * b[1] - a[1] * b[0];
+}
+
+OPEN3D_HOST_DEVICE inline double Dot3d(const double a[3], const double b[3]) {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+OPEN3D_HOST_DEVICE inline void Sub3d(double out[3],
+                                     const double a[3],
+                                     const double b[3]) {
+    out[0] = a[0] - b[0];
+    out[1] = a[1] - b[1];
+    out[2] = a[2] - b[2];
+}
+
+OPEN3D_HOST_DEVICE inline bool EdgeEdgeTest2D(const double v0[3],
+                                              const double u0[3],
+                                              const double u1[3],
+                                              double ax,
+                                              double ay,
+                                              int i0,
+                                              int i1) {
+    const double bx = u0[i0] - u1[i0];
+    const double by = u0[i1] - u1[i1];
+    const double cx = v0[i0] - u0[i0];
+    const double cy = v0[i1] - u0[i1];
+    const double f = ay * bx - ax * by;
+    const double d = by * cx - bx * cy;
+    if ((f > 0.0 && d >= 0.0 && d <= f) || (f < 0.0 && d <= 0.0 && d >= f)) {
+        const double e = ax * cy - ay * cx;
+        if (f > 0.0) {
+            if (e >= 0.0 && e <= f) return true;
+        } else {
+            if (e <= 0.0 && e >= f) return true;
+        }
+    }
+    return false;
+}
+
+OPEN3D_HOST_DEVICE inline bool EdgeAgainstTriEdges2D(const double v0[3],
+                                                     const double v1[3],
+                                                     const double u0[3],
+                                                     const double u1[3],
+                                                     const double u2[3],
+                                                     int i0,
+                                                     int i1) {
+    const double ax = v1[i0] - v0[i0];
+    const double ay = v1[i1] - v0[i1];
+    if (EdgeEdgeTest2D(v0, u0, u1, ax, ay, i0, i1)) return true;
+    if (EdgeEdgeTest2D(v0, u1, u2, ax, ay, i0, i1)) return true;
+    if (EdgeEdgeTest2D(v0, u2, u0, ax, ay, i0, i1)) return true;
+    return false;
+}
+
+OPEN3D_HOST_DEVICE inline bool PointInTri2D(const double v0[3],
+                                            const double u0[3],
+                                            const double u1[3],
+                                            const double u2[3],
+                                            int i0,
+                                            int i1) {
+    double a = u1[i1] - u0[i1];
+    double b = -(u1[i0] - u0[i0]);
+    double c = -a * u0[i0] - b * u0[i1];
+    const double d0 = a * v0[i0] + b * v0[i1] + c;
+
+    a = u2[i1] - u1[i1];
+    b = -(u2[i0] - u1[i0]);
+    c = -a * u1[i0] - b * u1[i1];
+    const double d1 = a * v0[i0] + b * v0[i1] + c;
+
+    a = u0[i1] - u2[i1];
+    b = -(u0[i0] - u2[i0]);
+    c = -a * u2[i0] - b * u2[i1];
+    const double d2 = a * v0[i0] + b * v0[i1] + c;
+
+    return (d0 * d1 > 0.0) && (d0 * d2 > 0.0);
+}
+
+OPEN3D_HOST_DEVICE inline bool CoplanarTriTri3d(const double n[3],
+                                                const double v0[3],
+                                                const double v1[3],
+                                                const double v2[3],
+                                                const double u0[3],
+                                                const double u1[3],
+                                                const double u2[3]) {
+    const double ax = DevAbs(n[0]);
+    const double ay = DevAbs(n[1]);
+    const double az = DevAbs(n[2]);
+    int i0, i1;
+    if (ax > ay) {
+        if (ax > az) {
+            i0 = 1;
+            i1 = 2;
+        } else {
+            i0 = 0;
+            i1 = 1;
+        }
+    } else {
+        if (az > ay) {
+            i0 = 0;
+            i1 = 1;
+        } else {
+            i0 = 0;
+            i1 = 2;
+        }
+    }
+    if (EdgeAgainstTriEdges2D(v0, v1, u0, u1, u2, i0, i1)) return true;
+    if (EdgeAgainstTriEdges2D(v1, v2, u0, u1, u2, i0, i1)) return true;
+    if (EdgeAgainstTriEdges2D(v2, v0, u0, u1, u2, i0, i1)) return true;
+    if (PointInTri2D(v0, u0, u1, u2, i0, i1)) return true;
+    if (PointInTri2D(u0, v0, v1, v2, i0, i1)) return true;
+    return false;
+}
+
+OPEN3D_HOST_DEVICE inline bool ComputeMollerIntervals(double vv0,
+                                                      double vv1,
+                                                      double vv2,
+                                                      double d0,
+                                                      double d1,
+                                                      double d2,
+                                                      double d0d1,
+                                                      double d0d2,
+                                                      double& a,
+                                                      double& b,
+                                                      double& c,
+                                                      double& x0,
+                                                      double& x1) {
+    if (d0d1 > 0.0) {
+        a = vv2;
+        b = (vv0 - vv2) * d2;
+        c = (vv1 - vv2) * d2;
+        x0 = d2 - d0;
+        x1 = d2 - d1;
+    } else if (d0d2 > 0.0) {
+        a = vv1;
+        b = (vv0 - vv1) * d1;
+        c = (vv2 - vv1) * d1;
+        x0 = d1 - d0;
+        x1 = d1 - d2;
+    } else if (d1 * d2 > 0.0 || d0 != 0.0) {
+        a = vv0;
+        b = (vv1 - vv0) * d0;
+        c = (vv2 - vv0) * d0;
+        x0 = d0 - d1;
+        x1 = d0 - d2;
+    } else if (d1 != 0.0) {
+        a = vv1;
+        b = (vv0 - vv1) * d1;
+        c = (vv2 - vv1) * d1;
+        x0 = d1 - d0;
+        x1 = d1 - d2;
+    } else if (d2 != 0.0) {
+        a = vv2;
+        b = (vv0 - vv2) * d2;
+        c = (vv1 - vv2) * d2;
+        x0 = d2 - d0;
+        x1 = d2 - d1;
+    } else {
+        return true;  // coplanar
+    }
+    return false;
+}
+
+/// Device-callable Möller 1997 triangle-triangle intersection test
+/// (Möller, "A Fast Triangle-Triangle Intersection Test", JGT 2(2), 1997),
+/// with the same mean/std normalization as
+/// geometry::IntersectionTest::TriangleTriangle3d.
+OPEN3D_HOST_DEVICE inline bool TriangleTriangle3dDevice(const double p0[3],
+                                                        const double p1[3],
+                                                        const double p2[3],
+                                                        const double q0[3],
+                                                        const double q1[3],
+                                                        const double q2[3]) {
+    constexpr double kEps = 1e-6;
+    double mu[3], sigma[3];
+    for (int k = 0; k < 3; ++k) {
+        mu[k] = (p0[k] + p1[k] + p2[k] + q0[k] + q1[k] + q2[k]) / 6.0;
+        const double dp0 = p0[k] - mu[k], dp1 = p1[k] - mu[k],
+                     dp2 = p2[k] - mu[k];
+        const double dq0 = q0[k] - mu[k], dq1 = q1[k] - mu[k],
+                     dq2 = q2[k] - mu[k];
+        sigma[k] = sqrt((dp0 * dp0 + dp1 * dp1 + dp2 * dp2 + dq0 * dq0 +
+                         dq1 * dq1 + dq2 * dq2) /
+                        5.0) +
+                   1e-12;
+    }
+
+    double v0[3], v1[3], v2[3], u0[3], u1[3], u2[3];
+    for (int k = 0; k < 3; ++k) {
+        v0[k] = (p0[k] - mu[k]) / sigma[k];
+        v1[k] = (p1[k] - mu[k]) / sigma[k];
+        v2[k] = (p2[k] - mu[k]) / sigma[k];
+        u0[k] = (q0[k] - mu[k]) / sigma[k];
+        u1[k] = (q1[k] - mu[k]) / sigma[k];
+        u2[k] = (q2[k] - mu[k]) / sigma[k];
+    }
+
+    double e1[3], e2[3], n1[3], n2[3];
+    Sub3d(e1, v1, v0);
+    Sub3d(e2, v2, v0);
+    Cross3d(n1, e1, e2);
+    const double d1 = -Dot3d(n1, v0);
+
+    double du0 = Dot3d(n1, u0) + d1;
+    double du1 = Dot3d(n1, u1) + d1;
+    double du2 = Dot3d(n1, u2) + d1;
+    if (DevAbs(du0) < kEps) du0 = 0.0;
+    if (DevAbs(du1) < kEps) du1 = 0.0;
+    if (DevAbs(du2) < kEps) du2 = 0.0;
+    const double du0du1 = du0 * du1;
+    const double du0du2 = du0 * du2;
+    if (du0du1 > 0.0 && du0du2 > 0.0) return false;
+
+    Sub3d(e1, u1, u0);
+    Sub3d(e2, u2, u0);
+    Cross3d(n2, e1, e2);
+    const double d2 = -Dot3d(n2, u0);
+
+    double dv0 = Dot3d(n2, v0) + d2;
+    double dv1 = Dot3d(n2, v1) + d2;
+    double dv2 = Dot3d(n2, v2) + d2;
+    if (DevAbs(dv0) < kEps) dv0 = 0.0;
+    if (DevAbs(dv1) < kEps) dv1 = 0.0;
+    if (DevAbs(dv2) < kEps) dv2 = 0.0;
+    const double dv0dv1 = dv0 * dv1;
+    const double dv0dv2 = dv0 * dv2;
+    if (dv0dv1 > 0.0 && dv0dv2 > 0.0) return false;
+
+    double dir[3];
+    Cross3d(dir, n1, n2);
+    double max_c = DevAbs(dir[0]);
+    int idx = 0;
+    if (DevAbs(dir[1]) > max_c) {
+        max_c = DevAbs(dir[1]);
+        idx = 1;
+    }
+    if (DevAbs(dir[2]) > max_c) {
+        idx = 2;
+    }
+
+    double a, b, c, x0, x1;
+    if (ComputeMollerIntervals(v0[idx], v1[idx], v2[idx], dv0, dv1, dv2, dv0dv1,
+                               dv0dv2, a, b, c, x0, x1)) {
+        return CoplanarTriTri3d(n1, v0, v1, v2, u0, u1, u2);
+    }
+    double d, e, f, y0, y1;
+    if (ComputeMollerIntervals(u0[idx], u1[idx], u2[idx], du0, du1, du2, du0du1,
+                               du0du2, d, e, f, y0, y1)) {
+        return CoplanarTriTri3d(n1, v0, v1, v2, u0, u1, u2);
+    }
+
+    const double xx = x0 * x1;
+    const double yy = y0 * y1;
+    const double xxyy = xx * yy;
+
+    double tmp = a * xxyy;
+    double isect1_0 = tmp + b * x1 * yy;
+    double isect1_1 = tmp + c * x0 * yy;
+    tmp = d * xxyy;
+    double isect2_0 = tmp + e * xx * y1;
+    double isect2_1 = tmp + f * xx * y0;
+
+    if (isect1_0 > isect1_1) {
+        const double t = isect1_0;
+        isect1_0 = isect1_1;
+        isect1_1 = t;
+    }
+    if (isect2_0 > isect2_1) {
+        const double t = isect2_0;
+        isect2_0 = isect2_1;
+        isect2_1 = t;
+    }
+    return !(isect1_1 < isect2_0 || isect2_1 < isect1_0);
+}
+
+inline TopologyMetricsResult ComputeTopologyMetricsImpl(
+        const core::Tensor& vertices,
+        const core::Tensor& triangles,
+        bool need_non_manifold_edges,
+        bool need_boundary_edges,
+        bool need_non_manifold_vertices,
+        bool need_degenerate_faces,
+        bool need_connected_components,
+        bool need_flipped_winding_faces,
+        bool need_is_orientable,
+        double area_eps,
+        const core::Tensor& ref_face_normals) {
+    TopologyMetricsResult res;
+    const core::Device device = triangles.GetDevice();
+    const int64_t num_verts = vertices.GetLength();
+    const int64_t num_tris = triangles.GetLength();
+    if (num_tris == 0) {
+        return res;
+    }
+
+    const bool has_ref = ref_face_normals.NumElements() > 0;
+    if (need_flipped_winding_faces && has_ref &&
+        ref_face_normals.NumElements() != num_tris * 3) {
+        utility::LogError(
+                "ref_face_normals must have shape ({}, 3), got {} elements.",
+                num_tris, ref_face_normals.NumElements());
+    }
+
+    const bool need_verts_f64 =
+            need_degenerate_faces || (need_flipped_winding_faces && has_ref);
+    core::Tensor tris_i32 = triangles.To(core::Int32).Contiguous();
+    const int32_t* tris_ptr = tris_i32.GetDataPtr<int32_t>();
+    core::Tensor verts_f64 = need_verts_f64
+                                     ? vertices.To(core::Float64).Contiguous()
+                                     : core::Tensor({0}, core::Float64, device);
+    const double* verts_ptr =
+            need_verts_f64 ? verts_f64.GetDataPtr<double>() : nullptr;
+
+    constexpr int64_t kChunk = 256;
+
+    // 1. Degenerate faces (standalone pass, no CSR / UF needed).
+    if (need_degenerate_faces) {
+        core::Tensor deg_count = core::Tensor::Zeros({1}, core::Int32, device);
+        int32_t* deg_ptr = deg_count.GetDataPtr<int32_t>();
+        const int64_t num_chunks = (num_tris + kChunk - 1) / kChunk;
+        core::ParallelFor(device, num_chunks, [=] OPEN3D_DEVICE(int64_t ch) {
+            const int64_t begin = ch * kChunk;
+            const int64_t end = DevMin(begin + kChunk, num_tris);
+            int32_t local = 0;
+            for (int64_t f = begin; f < end; ++f) {
+                const double* p0 = verts_ptr + 3 * tris_ptr[3 * f];
+                const double* p1 = verts_ptr + 3 * tris_ptr[3 * f + 1];
+                const double* p2 = verts_ptr + 3 * tris_ptr[3 * f + 2];
+                const double e1x = p1[0] - p0[0], e1y = p1[1] - p0[1],
+                             e1z = p1[2] - p0[2];
+                const double e2x = p2[0] - p0[0], e2y = p2[1] - p0[1],
+                             e2z = p2[2] - p0[2];
+                const double cx = e1y * e2z - e1z * e2y;
+                const double cy = e1z * e2x - e1x * e2z;
+                const double cz = e1x * e2y - e1y * e2x;
+                const double area = 0.5 * sqrt(cx * cx + cy * cy + cz * cz);
+                if (area <= area_eps) local += 1;
+            }
+            if (local > 0) AtomicFetchAddI32(deg_ptr, local);
+        });
+        res.num_degenerate_faces =
+                static_cast<int64_t>(deg_count.Item<int32_t>());
+    }
+
+    // 1b. Flipped winding faces against explicit ref_face_normals (no CSR /
+    // UF).
+    if (need_flipped_winding_faces && has_ref) {
+        core::Tensor ref_f64 =
+                ref_face_normals.To(device, core::Float64).Contiguous();
+        const double* ref_ptr = ref_f64.GetDataPtr<double>();
+        core::Tensor flip_count = core::Tensor::Zeros({1}, core::Int32, device);
+        int32_t* flip_ptr = flip_count.GetDataPtr<int32_t>();
+        const int64_t num_chunks = (num_tris + kChunk - 1) / kChunk;
+        core::ParallelFor(device, num_chunks, [=] OPEN3D_DEVICE(int64_t ch) {
+            const int64_t begin = ch * kChunk;
+            const int64_t end = DevMin(begin + kChunk, num_tris);
+            int32_t local = 0;
+            for (int64_t f = begin; f < end; ++f) {
+                const double* p0 = verts_ptr + 3 * tris_ptr[3 * f];
+                const double* p1 = verts_ptr + 3 * tris_ptr[3 * f + 1];
+                const double* p2 = verts_ptr + 3 * tris_ptr[3 * f + 2];
+                const double e1x = p1[0] - p0[0], e1y = p1[1] - p0[1],
+                             e1z = p1[2] - p0[2];
+                const double e2x = p2[0] - p0[0], e2y = p2[1] - p0[1],
+                             e2z = p2[2] - p0[2];
+                const double nx = e1y * e2z - e1z * e2y;
+                const double ny = e1z * e2x - e1x * e2z;
+                const double nz = e1x * e2y - e1y * e2x;
+                const double* rn = ref_ptr + 3 * f;
+                if (nx * rn[0] + ny * rn[1] + nz * rn[2] < 0.0) local += 1;
+            }
+            if (local > 0) AtomicFetchAddI32(flip_ptr, local);
+        });
+        res.num_flipped_winding_faces =
+                static_cast<int64_t>(flip_count.Item<int32_t>());
+        res.flipped_winding_ratio =
+                static_cast<double>(res.num_flipped_winding_faces) /
+                static_cast<double>(num_tris);
+    }
+
+    const bool need_flipped_parity = need_flipped_winding_faces && !has_ref;
+    const bool need_uf =
+            need_connected_components || need_is_orientable || need_flipped_parity;
+    const bool need_edge_csr = need_non_manifold_edges || need_boundary_edges ||
+                               need_non_manifold_vertices || need_uf;
+    if (!need_edge_csr) {
+        return res;
+    }
+
+    EdgeCSR csr = BuildEdgeCSR(device, tris_ptr, num_tris);
+    const int64_t num_edges = csr.num_edges;
+    const int32_t* off_ptr = csr.edge2corner_offsets.GetDataPtr<int32_t>();
+    const int32_t* val_ptr = csr.edge2corner_val.GetDataPtr<int32_t>();
+    const int32_t* c2e_ptr = csr.corner2edge.GetDataPtr<int32_t>();
+
+    // 2. Non-manifold / boundary edge counts.
+    if (need_non_manifold_edges || need_boundary_edges) {
+        core::Tensor counts = core::Tensor::Zeros({2}, core::Int32, device);
+        int32_t* cnt_ptr = counts.GetDataPtr<int32_t>();
+        const int64_t num_chunks = (num_edges + kChunk - 1) / kChunk;
+        core::ParallelFor(device, num_chunks, [=] OPEN3D_DEVICE(int64_t ch) {
+            const int64_t begin = ch * kChunk;
+            const int64_t end = DevMin(begin + kChunk, num_edges);
+            int32_t local_nm = 0;
+            int32_t local_bnd = 0;
+            for (int64_t eid = begin; eid < end; ++eid) {
+                const int32_t deg = off_ptr[eid + 1] - off_ptr[eid];
+                if (deg > 2) local_nm += 1;
+                if (deg == 1) local_bnd += 1;
+            }
+            if (local_nm > 0) AtomicFetchAddI32(&cnt_ptr[0], local_nm);
+            if (local_bnd > 0) AtomicFetchAddI32(&cnt_ptr[1], local_bnd);
+        });
+        core::Tensor counts_cpu = counts.To(core::Device()).Contiguous();
+        const int32_t* cp = counts_cpu.GetDataPtr<int32_t>();
+        if (need_non_manifold_edges) {
+            res.num_non_manifold_edges = static_cast<int64_t>(cp[0]);
+        }
+        if (need_boundary_edges) {
+            res.num_boundary_edges = static_cast<int64_t>(cp[1]);
+        }
+    }
+
+    // 3. Non-manifold vertices via vertex-to-face CSR and O(deg) fan walk.
+    if (need_non_manifold_vertices && num_verts > 0) {
+        const int64_t num_corners = 3 * num_tris;
+        core::Tensor vf_keys({num_corners}, core::UInt64, device);
+        core::Tensor vf_faces({num_corners}, core::Int32, device);
+        uint64_t* vfk_ptr = vf_keys.GetDataPtr<uint64_t>();
+        int32_t* vff_ptr = vf_faces.GetDataPtr<int32_t>();
+
+        core::ParallelFor(device, num_corners, [=] OPEN3D_DEVICE(int64_t c) {
+            vfk_ptr[c] =
+                    static_cast<uint64_t>(static_cast<uint32_t>(tris_ptr[c]));
+            vff_ptr[c] = static_cast<int32_t>(c / 3);
+        });
+        SortPairsUint64Int32(device, vfk_ptr, vff_ptr, num_corners);
+
+        core::Tensor vf_offsets =
+                core::Tensor::Zeros({num_verts + 1}, core::Int32, device);
+        int32_t* vfo_ptr = vf_offsets.GetDataPtr<int32_t>();
+        core::ParallelFor(device, num_corners, [=] OPEN3D_DEVICE(int64_t i) {
+            const uint64_t v = vfk_ptr[i];
+            if (v < static_cast<uint64_t>(num_verts)) {
+                AtomicFetchAddI32(&vfo_ptr[v + 1], 1);
+            }
+        });
+        // vfo_ptr[0] = 0, vfo_ptr[v+1] = count(v). Exclusive scan of
+        // vfo_ptr[1..num_verts] gives start of v at index v.
+        core::Tensor vf_counts = vf_offsets.Slice(0, 1, num_verts + 1);
+        core::Tensor vf_start({num_verts}, core::Int32, device);
+        int32_t* vfc_ptr = vf_counts.GetDataPtr<int32_t>();
+        int32_t* vfst_ptr = vf_start.GetDataPtr<int32_t>();
+        const int64_t total_corners_valid =
+                ExclusiveScanInt32(device, vfc_ptr, vfst_ptr, num_verts);
+        (void)total_corners_valid;
+
+        core::Tensor nmv_count = core::Tensor::Zeros({1}, core::Int32, device);
+        int32_t* nmv_ptr = nmv_count.GetDataPtr<int32_t>();
+        const int64_t num_chunks = (num_verts + kChunk - 1) / kChunk;
+        core::ParallelFor(device, num_chunks, [=] OPEN3D_DEVICE(int64_t ch) {
+            const int64_t begin_v = ch * kChunk;
+            const int64_t end_v = DevMin(begin_v + kChunk, num_verts);
+            int32_t local_nmv = 0;
+            for (int64_t v = begin_v; v < end_v; ++v) {
+                const int32_t deg = vfc_ptr[v];
+                if (deg <= 1) continue;
+                const int32_t s = vfst_ptr[v];
+                const int32_t e = s + deg;
+                bool manifold = true;
+                for (int32_t idx = s; idx < e; ++idx) {
+                    const int32_t f = vff_ptr[idx];
+                    int32_t k = -1;
+                    if (tris_ptr[3 * f] == static_cast<int32_t>(v))
+                        k = 0;
+                    else if (tris_ptr[3 * f + 1] == static_cast<int32_t>(v))
+                        k = 1;
+                    else if (tris_ptr[3 * f + 2] == static_cast<int32_t>(v))
+                        k = 2;
+                    if (k < 0) continue;
+                    // Degenerate repeated vertex index in same triangle.
+                    if (tris_ptr[3 * f + ((k + 1) % 3)] ==
+                                static_cast<int32_t>(v) ||
+                        tris_ptr[3 * f + ((k + 2) % 3)] ==
+                                static_cast<int32_t>(v)) {
+                        manifold = false;
+                        break;
+                    }
+                    const int32_t ea = c2e_ptr[3 * f + k];
+                    const int32_t eb = c2e_ptr[3 * f + ((k + 2) % 3)];
+                    if (off_ptr[ea + 1] - off_ptr[ea] > 2 ||
+                        off_ptr[eb + 1] - off_ptr[eb] > 2) {
+                        manifold = false;
+                        break;
+                    }
+                }
+                if (!manifold) {
+                    local_nmv += 1;
+                    continue;
+                }
+
+                auto get_neighbor_face = [&](int32_t f, int32_t eid) {
+                    const int32_t es = off_ptr[eid];
+                    const int32_t ee = off_ptr[eid + 1];
+                    if (ee - es != 2) return int32_t(-1);
+                    const int32_t fa = val_ptr[es] / 3;
+                    const int32_t fb = val_ptr[es + 1] / 3;
+                    return (fa == f) ? fb : fa;
+                };
+                auto get_incident_edges = [&](int32_t f, int32_t& ea,
+                                              int32_t& eb) {
+                    int32_t k = 0;
+                    if (tris_ptr[3 * f + 1] == static_cast<int32_t>(v))
+                        k = 1;
+                    else if (tris_ptr[3 * f + 2] == static_cast<int32_t>(v))
+                        k = 2;
+                    ea = c2e_ptr[3 * f + k];
+                    eb = c2e_ptr[3 * f + ((k + 2) % 3)];
+                };
+
+                const int32_t f_start = vff_ptr[s];
+                int32_t ea0 = 0, eb0 = 0;
+                get_incident_edges(f_start, ea0, eb0);
+                int32_t visited = 1;
+                bool closed = false;
+
+                int32_t prev = f_start;
+                int32_t cur = get_neighbor_face(f_start, ea0);
+                while (cur >= 0 && visited <= deg) {
+                    if (cur == f_start) {
+                        closed = true;
+                        break;
+                    }
+                    visited += 1;
+                    int32_t ea = 0, eb = 0;
+                    get_incident_edges(cur, ea, eb);
+                    const int32_t na = get_neighbor_face(cur, ea);
+                    const int32_t nb = get_neighbor_face(cur, eb);
+                    const int32_t next = (na == prev) ? nb : na;
+                    prev = cur;
+                    cur = next;
+                }
+                if (!closed) {
+                    prev = f_start;
+                    cur = get_neighbor_face(f_start, eb0);
+                    while (cur >= 0 && visited <= deg) {
+                        if (cur == f_start) break;
+                        visited += 1;
+                        int32_t ea = 0, eb = 0;
+                        get_incident_edges(cur, ea, eb);
+                        const int32_t na = get_neighbor_face(cur, ea);
+                        const int32_t nb = get_neighbor_face(cur, eb);
+                        const int32_t next = (na == prev) ? nb : na;
+                        prev = cur;
+                        cur = next;
+                    }
+                }
+                if (visited != deg) {
+                    local_nmv += 1;
+                }
+            }
+            if (local_nmv > 0) AtomicFetchAddI32(nmv_ptr, local_nmv);
+        });
+        res.num_non_manifold_vertices =
+                static_cast<int64_t>(nmv_count.Item<int32_t>());
+    }
+
+    // 4. Connected components, IsOrientable, and parity-based
+    // FlippedWindingFaces.
+    if (need_uf) {
+        const bool need_parity = need_is_orientable || need_flipped_parity;
+        core::Tensor uf_u({num_edges}, core::Int32, device);
+        core::Tensor uf_v({num_edges}, core::Int32, device);
+        core::Tensor uf_rel =
+                need_parity ? core::Tensor({num_edges}, core::UInt8, device)
+                            : core::Tensor({0}, core::UInt8, device);
+        int32_t* uf_u_ptr = uf_u.GetDataPtr<int32_t>();
+        int32_t* uf_v_ptr = uf_v.GetDataPtr<int32_t>();
+        uint8_t* uf_rel_ptr =
+                need_parity ? uf_rel.GetDataPtr<uint8_t>() : nullptr;
+
+        core::ParallelFor(device, num_edges, [=] OPEN3D_DEVICE(int64_t eid) {
+            const int32_t s = off_ptr[eid];
+            const int32_t e = off_ptr[eid + 1];
+            if (e - s != 2) {
+                uf_u_ptr[eid] = -1;
+                uf_v_ptr[eid] = -1;
+                if (need_parity) uf_rel_ptr[eid] = 0;
+                return;
+            }
+            const int32_t c0 = val_ptr[s];
+            const int32_t c1 = val_ptr[s + 1];
+            const int32_t f0 = c0 / 3;
+            const int32_t f1 = c1 / 3;
+            if (f0 == f1) {
+                uf_u_ptr[eid] = -1;
+                uf_v_ptr[eid] = -1;
+                if (need_parity) uf_rel_ptr[eid] = 0;
+                return;
+            }
+            uf_u_ptr[eid] = f0;
+            uf_v_ptr[eid] = f1;
+            if (need_parity) {
+                uf_rel_ptr[eid] = (tris_ptr[c0] == tris_ptr[c1]) ? 1 : 0;
+            }
+        });
+
+        core::Tensor uf_state({num_tris}, core::UInt32, device);
+        uint32_t* state_ptr = uf_state.GetDataPtr<uint32_t>();
+        if (need_parity) {
+            SolveSignedUnionFind<true>(device, state_ptr, num_tris, uf_u_ptr,
+                                       uf_v_ptr, uf_rel_ptr, num_edges);
+        } else {
+            SolveSignedUnionFind<false>(device, state_ptr, num_tris, uf_u_ptr,
+                                        uf_v_ptr, nullptr, num_edges);
+        }
+
+        if (need_connected_components || need_flipped_parity) {
+            core::Tensor is_root({num_tris}, core::Int32, device);
+            int32_t* is_root_ptr = is_root.GetDataPtr<int32_t>();
+            core::ParallelFor(device, num_tris, [=] OPEN3D_DEVICE(int64_t f) {
+                is_root_ptr[f] =
+                        ((state_ptr[f] >> 1) == static_cast<uint32_t>(f)) ? 1
+                                                                          : 0;
+            });
+            core::Tensor root_cid({num_tris}, core::Int32, device);
+            int32_t* root_cid_ptr = root_cid.GetDataPtr<int32_t>();
+            const int64_t num_comps = ExclusiveScanInt32(
+                    device, is_root_ptr, root_cid_ptr, num_tris);
+            if (need_connected_components) {
+                res.num_connected_components = num_comps;
+            }
+            if (need_flipped_parity && num_comps > 0) {
+                core::Tensor comp_p0 =
+                        core::Tensor::Zeros({num_comps}, core::Int32, device);
+                core::Tensor comp_p1 =
+                        core::Tensor::Zeros({num_comps}, core::Int32, device);
+                int32_t* p0_ptr = comp_p0.GetDataPtr<int32_t>();
+                int32_t* p1_ptr = comp_p1.GetDataPtr<int32_t>();
+                const int64_t num_chunks = (num_tris + kChunk - 1) / kChunk;
+                core::ParallelFor(
+                        device, num_chunks, [=] OPEN3D_DEVICE(int64_t ch) {
+                            const int64_t begin = ch * kChunk;
+                            const int64_t end = DevMin(begin + kChunk, num_tris);
+                            int32_t cur_cid = -1;
+                            int32_t acc0 = 0, acc1 = 0;
+                            for (int64_t f = begin; f < end; ++f) {
+                                const uint32_t st = state_ptr[f];
+                                const int32_t cid = root_cid_ptr[st >> 1];
+                                const bool par = (st & 1u) != 0;
+                                if (cid != cur_cid) {
+                                    if (cur_cid >= 0) {
+                                        if (acc0 > 0)
+                                            AtomicFetchAddI32(&p0_ptr[cur_cid],
+                                                              acc0);
+                                        if (acc1 > 0)
+                                            AtomicFetchAddI32(&p1_ptr[cur_cid],
+                                                              acc1);
+                                    }
+                                    cur_cid = cid;
+                                    acc0 = 0;
+                                    acc1 = 0;
+                                }
+                                if (par)
+                                    acc1 += 1;
+                                else
+                                    acc0 += 1;
+                            }
+                            if (cur_cid >= 0) {
+                                if (acc0 > 0)
+                                    AtomicFetchAddI32(&p0_ptr[cur_cid], acc0);
+                                if (acc1 > 0)
+                                    AtomicFetchAddI32(&p1_ptr[cur_cid], acc1);
+                            }
+                        });
+                core::Tensor flip_sum =
+                        core::Tensor::Zeros({1}, core::Int32, device);
+                int32_t* fs_ptr = flip_sum.GetDataPtr<int32_t>();
+                const int64_t c_chunks = (num_comps + kChunk - 1) / kChunk;
+                core::ParallelFor(
+                        device, c_chunks, [=] OPEN3D_DEVICE(int64_t ch) {
+                            const int64_t begin = ch * kChunk;
+                            const int64_t end =
+                                    DevMin(begin + kChunk, num_comps);
+                            int32_t local = 0;
+                            for (int64_t cid = begin; cid < end; ++cid) {
+                                const int32_t c0 = p0_ptr[cid];
+                                const int32_t c1 = p1_ptr[cid];
+                                local += (c0 < c1) ? c0 : c1;
+                            }
+                            if (local > 0) AtomicFetchAddI32(fs_ptr, local);
+                        });
+                res.num_flipped_winding_faces =
+                        static_cast<int64_t>(flip_sum.Item<int32_t>());
+                res.flipped_winding_ratio =
+                        static_cast<double>(res.num_flipped_winding_faces) /
+                        static_cast<double>(num_tris);
+            }
+        }
+
+        if (need_is_orientable) {
+            core::Tensor non_orientable =
+                    core::Tensor::Zeros({1}, core::Int32, device);
+            int32_t* no_ptr = non_orientable.GetDataPtr<int32_t>();
+            core::ParallelFor(device, num_edges, [=] OPEN3D_DEVICE(int64_t eid) {
+                const int32_t s = off_ptr[eid];
+                const int32_t e = off_ptr[eid + 1];
+                if (e - s != 2) return;
+                const int32_t c0 = val_ptr[s];
+                const int32_t c1 = val_ptr[s + 1];
+                const int32_t f0 = c0 / 3;
+                const int32_t f1 = c1 / 3;
+                if (f0 == f1) return;
+                const uint32_t r0 = state_ptr[f0] >> 1;
+                const uint32_t r1 = state_ptr[f1] >> 1;
+                const uint32_t p0 = state_ptr[f0] & 1u;
+                const uint32_t p1 = state_ptr[f1] & 1u;
+                const uint32_t rel = (tris_ptr[c0] == tris_ptr[c1]) ? 1u : 0u;
+                if (r0 == r1 && ((p0 ^ p1) != rel)) {
+                    *no_ptr = 1;
+                }
+            });
+            res.is_orientable = (non_orientable.Item<int32_t>() == 0);
+        }
+    }
+
+    return res;
+}
+
+inline void ExtractEdgeRaysImpl(const core::Tensor& vertices,
+                                const core::Tensor& triangles,
+                                core::Tensor& edge_rays,
+                                core::Tensor& edge2corner_offsets,
+                                core::Tensor& edge2corner_val) {
+    const core::Device device = triangles.GetDevice();
+    const int64_t num_tris = triangles.GetLength();
+    if (num_tris == 0) {
+        edge_rays = core::Tensor({0, 6}, core::Float32, device);
+        edge2corner_offsets = core::Tensor::Zeros({1}, core::Int32, device);
+        edge2corner_val = core::Tensor({0}, core::Int32, device);
+        return;
+    }
+
+    core::Tensor tris_i32 = triangles.To(core::Int32).Contiguous();
+    core::Tensor verts_f32 = vertices.To(core::Float32).Contiguous();
+    const int32_t* tris_ptr = tris_i32.GetDataPtr<int32_t>();
+    const float* verts_ptr = verts_f32.GetDataPtr<float>();
+
+    EdgeCSR csr = BuildEdgeCSR(device, tris_ptr, num_tris);
+    const int64_t num_edges = csr.num_edges;
+    const int32_t* ep_ptr = csr.edge_endpoints.GetDataPtr<int32_t>();
+
+    edge_rays = core::Tensor({num_edges, 6}, core::Float32, device);
+    float* ray_ptr = edge_rays.GetDataPtr<float>();
+    // Unnormalized dir = p_v - p_u so t_hit in [0, 1] corresponds to the edge.
+    core::ParallelFor(device, num_edges, [=] OPEN3D_DEVICE(int64_t eid) {
+        const int32_t u = ep_ptr[2 * eid];
+        const int32_t v = ep_ptr[2 * eid + 1];
+        const float* pu = verts_ptr + 3 * u;
+        const float* pv = verts_ptr + 3 * v;
+        float* r = ray_ptr + 6 * eid;
+        r[0] = pu[0];
+        r[1] = pu[1];
+        r[2] = pu[2];
+        r[3] = pv[0] - pu[0];
+        r[4] = pv[1] - pu[1];
+        r[5] = pv[2] - pu[2];
+    });
+    edge2corner_offsets = csr.edge2corner_offsets;
+    edge2corner_val = csr.edge2corner_val;
+}
+
+inline core::Tensor FilterSelfIntersectionsImpl(
+        const core::Tensor& vertices,
+        const core::Tensor& triangles,
+        const core::Tensor& edge2corner_offsets,
+        const core::Tensor& edge2corner_val,
+        const core::Tensor& ray_ids,
+        const core::Tensor& primitive_ids,
+        const core::Tensor& t_hit,
+        bool first_only) {
+    const core::Device device = triangles.GetDevice();
+    const core::Dtype tri_dtype = triangles.GetDtype();
+    const int64_t num_hits = ray_ids.GetLength();
+    if (num_hits == 0) {
+        if (first_only) {
+            return core::Tensor::Zeros({1}, core::Int32, device);
+        }
+        return core::Tensor({0, 2}, tri_dtype, device);
+    }
+
+    core::Tensor tris_i32 = triangles.To(core::Int32).Contiguous();
+    core::Tensor verts_f64 = vertices.To(core::Float64).Contiguous();
+    core::Tensor off_c = edge2corner_offsets.Contiguous();
+    core::Tensor val_c = edge2corner_val.Contiguous();
+    core::Tensor rids_c = ray_ids.To(core::UInt32).Contiguous();
+    core::Tensor pids_c = primitive_ids.To(core::UInt32).Contiguous();
+    core::Tensor thit_c = t_hit.To(core::Float32).Contiguous();
+
+    const int32_t* tris_ptr = tris_i32.GetDataPtr<int32_t>();
+    const double* verts_ptr = verts_f64.GetDataPtr<double>();
+    const int32_t* off_ptr = off_c.GetDataPtr<int32_t>();
+    const int32_t* val_ptr = val_c.GetDataPtr<int32_t>();
+    const uint32_t* rids_ptr = rids_c.GetDataPtr<uint32_t>();
+    const uint32_t* pids_ptr = pids_c.GetDataPtr<uint32_t>();
+    const float* thit_ptr = thit_c.GetDataPtr<float>();
+
+    if (first_only) {
+        core::Tensor found = core::Tensor::Zeros({1}, core::Int32, device);
+        int32_t* found_ptr = found.GetDataPtr<int32_t>();
+        core::ParallelFor(device, num_hits, [=] OPEN3D_DEVICE(int64_t h) {
+            const float t = thit_ptr[h];
+            if (!(t >= 0.0f && t <= 1.0f + 1e-4f)) return;
+            const int32_t eid = static_cast<int32_t>(rids_ptr[h]);
+            const int32_t f2 = static_cast<int32_t>(pids_ptr[h]);
+            const int32_t b0 = tris_ptr[3 * f2];
+            const int32_t b1 = tris_ptr[3 * f2 + 1];
+            const int32_t b2 = tris_ptr[3 * f2 + 2];
+            const int32_t es = off_ptr[eid];
+            const int32_t ee = off_ptr[eid + 1];
+            for (int32_t j = es; j < ee; ++j) {
+                const int32_t f1 = val_ptr[j] / 3;
+                if (f1 == f2) continue;
+                const int32_t a0 = tris_ptr[3 * f1];
+                const int32_t a1 = tris_ptr[3 * f1 + 1];
+                const int32_t a2 = tris_ptr[3 * f1 + 2];
+                if (a0 == b0 || a0 == b1 || a0 == b2 || a1 == b0 || a1 == b1 ||
+                    a1 == b2 || a2 == b0 || a2 == b1 || a2 == b2) {
+                    continue;
+                }
+                if (TriangleTriangle3dDevice(
+                            verts_ptr + 3 * a0, verts_ptr + 3 * a1,
+                            verts_ptr + 3 * a2, verts_ptr + 3 * b0,
+                            verts_ptr + 3 * b1, verts_ptr + 3 * b2)) {
+                    *found_ptr = 1;
+                    return;
+                }
+            }
+        });
+        return found;
+    }
+
+    // Full pair extraction: expand (hit h, incident face f1) slots via scan.
+    core::Tensor slot_counts({num_hits}, core::Int32, device);
+    core::Tensor slot_offsets({num_hits}, core::Int32, device);
+    int32_t* sc_ptr = slot_counts.GetDataPtr<int32_t>();
+    int32_t* so_ptr = slot_offsets.GetDataPtr<int32_t>();
+
+    core::ParallelFor(device, num_hits, [=] OPEN3D_DEVICE(int64_t h) {
+        const float t = thit_ptr[h];
+        if (!(t >= 0.0f && t <= 1.0f + 1e-4f)) {
+            sc_ptr[h] = 0;
+            return;
+        }
+        const int32_t eid = static_cast<int32_t>(rids_ptr[h]);
+        sc_ptr[h] = off_ptr[eid + 1] - off_ptr[eid];
+    });
+    const int64_t total_slots =
+            ExclusiveScanInt32(device, sc_ptr, so_ptr, num_hits);
+    if (total_slots == 0) {
+        return core::Tensor({0, 2}, tri_dtype, device);
+    }
+
+    constexpr uint64_t kInvalidKey = 0xFFFFFFFFFFFFFFFFULL;
+    core::Tensor keys({total_slots}, core::UInt64, device);
+    core::Tensor dummy_vals({total_slots}, core::Int32, device);
+    keys.Fill(kInvalidKey);
+    uint64_t* keys_ptr = keys.GetDataPtr<uint64_t>();
+    int32_t* dvals_ptr = dummy_vals.GetDataPtr<int32_t>();
+
+    core::ParallelFor(device, num_hits, [=] OPEN3D_DEVICE(int64_t h) {
+        const int32_t cnt = sc_ptr[h];
+        if (cnt == 0) return;
+        const int32_t eid = static_cast<int32_t>(rids_ptr[h]);
+        const int32_t f2 = static_cast<int32_t>(pids_ptr[h]);
+        const int32_t b0 = tris_ptr[3 * f2];
+        const int32_t b1 = tris_ptr[3 * f2 + 1];
+        const int32_t b2 = tris_ptr[3 * f2 + 2];
+        const int32_t es = off_ptr[eid];
+        const int32_t out_base = so_ptr[h];
+        for (int32_t k = 0; k < cnt; ++k) {
+            const int32_t f1 = val_ptr[es + k] / 3;
+            dvals_ptr[out_base + k] = 0;
+            if (f1 == f2) continue;
+            const int32_t a0 = tris_ptr[3 * f1];
+            const int32_t a1 = tris_ptr[3 * f1 + 1];
+            const int32_t a2 = tris_ptr[3 * f1 + 2];
+            if (a0 == b0 || a0 == b1 || a0 == b2 || a1 == b0 || a1 == b1 ||
+                a1 == b2 || a2 == b0 || a2 == b1 || a2 == b2) {
+                continue;
+            }
+            if (TriangleTriangle3dDevice(verts_ptr + 3 * a0, verts_ptr + 3 * a1,
+                                         verts_ptr + 3 * a2, verts_ptr + 3 * b0,
+                                         verts_ptr + 3 * b1,
+                                         verts_ptr + 3 * b2)) {
+                const uint32_t lo = static_cast<uint32_t>(f1 < f2 ? f1 : f2);
+                const uint32_t hi = static_cast<uint32_t>(f1 < f2 ? f2 : f1);
+                keys_ptr[out_base + k] = (static_cast<uint64_t>(lo) << 32) | hi;
+            }
+        }
+    });
+
+    SortPairsUint64Int32(device, keys_ptr, dvals_ptr, total_slots);
+
+    core::Tensor is_uniq({total_slots}, core::Int32, device);
+    core::Tensor uniq_off({total_slots}, core::Int32, device);
+    int32_t* iu_ptr = is_uniq.GetDataPtr<int32_t>();
+    int32_t* uo_ptr = uniq_off.GetDataPtr<int32_t>();
+    core::ParallelFor(device, total_slots, [=] OPEN3D_DEVICE(int64_t i) {
+        const uint64_t k = keys_ptr[i];
+        iu_ptr[i] = (k != kInvalidKey && (i == 0 || k != keys_ptr[i - 1])) ? 1
+                                                                            : 0;
+    });
+    const int64_t num_pairs =
+            ExclusiveScanInt32(device, iu_ptr, uo_ptr, total_slots);
+    if (num_pairs == 0) {
+        return core::Tensor({0, 2}, tri_dtype, device);
+    }
+
+    core::Tensor out_i32({num_pairs, 2}, core::Int32, device);
+    int32_t* out_ptr = out_i32.GetDataPtr<int32_t>();
+    core::ParallelFor(device, total_slots, [=] OPEN3D_DEVICE(int64_t i) {
+        if (iu_ptr[i] != 0) {
+            const uint64_t k = keys_ptr[i];
+            const int64_t dst = uo_ptr[i];
+            out_ptr[2 * dst] = static_cast<int32_t>(k >> 32);
+            out_ptr[2 * dst + 1] = static_cast<int32_t>(k & 0xFFFFFFFFULL);
+        }
+    });
+    return (tri_dtype == core::Int32) ? out_i32 : out_i32.To(tri_dtype);
+}
+
+inline UVAtlasMetricsResult ComputeUVAtlasMetricsImpl(
+        const core::Tensor& vertices,
+        const core::Tensor& triangles,
+        const core::Tensor& texture_uvs,
+        const core::Tensor& chart_ids,
+        bool need_num_charts,
+        bool need_raster,
+        bool need_texel_density,
+        bool need_degenerate_uv_faces,
+        size_t tex_size,
+        double area_eps) {
+    UVAtlasMetricsResult res;
+    const core::Device device = texture_uvs.GetDevice();
+    const int64_t num_tris = texture_uvs.GetLength();
+    if (num_tris == 0) {
+        return res;
+    }
+
+    core::Tensor uvs_f64 = texture_uvs.To(core::Float64).Contiguous();
+    const double* uvs_ptr = uvs_f64.GetDataPtr<double>();
+    constexpr int64_t kChunk = 256;
+
+    // 1. Number of UV charts (from chart_ids if present, else quantized UV
+    // edge Union-Find with exact endpoint verification).
+    if (need_num_charts) {
+        if (chart_ids.NumElements() == num_tris) {
+            core::Tensor cids_i64 = chart_ids.To(core::Int64).Contiguous();
+            const int64_t* cid_ptr = cids_i64.GetDataPtr<int64_t>();
+            core::Tensor keys({num_tris}, core::UInt64, device);
+            core::Tensor vals({num_tris}, core::Int32, device);
+            uint64_t* keys_ptr = keys.GetDataPtr<uint64_t>();
+            int32_t* vals_ptr = vals.GetDataPtr<int32_t>();
+            core::ParallelFor(device, num_tris, [=] OPEN3D_DEVICE(int64_t f) {
+                keys_ptr[f] = static_cast<uint64_t>(cid_ptr[f]) ^
+                              (1ULL << 63);
+                vals_ptr[f] = static_cast<int32_t>(f);
+            });
+            SortPairsUint64Int32(device, keys_ptr, vals_ptr, num_tris);
+            core::Tensor is_new({num_tris}, core::Int32, device);
+            int32_t* in_ptr = is_new.GetDataPtr<int32_t>();
+            core::ParallelFor(device, num_tris, [=] OPEN3D_DEVICE(int64_t i) {
+                in_ptr[i] = (i == 0 || keys_ptr[i] != keys_ptr[i - 1]) ? 1 : 0;
+            });
+            res.num_uv_charts = static_cast<int64_t>(
+                    is_new.Sum({0}).Item<int32_t>());
+        } else {
+            const int64_t num_corners = 3 * num_tris;
+            core::Tensor q_edges({num_corners, 4}, core::Int32, device);
+            core::Tensor keys({num_corners}, core::UInt64, device);
+            core::Tensor vals({num_corners}, core::Int32, device);
+            int32_t* qe_ptr = q_edges.GetDataPtr<int32_t>();
+            uint64_t* keys_ptr = keys.GetDataPtr<uint64_t>();
+            int32_t* vals_ptr = vals.GetDataPtr<int32_t>();
+
+            constexpr double kQuantScale = 1e6;
+            core::ParallelFor(
+                    device, num_corners, [=] OPEN3D_DEVICE(int64_t c) {
+                        const int64_t f = c / 3;
+                        const int64_t k = c % 3;
+                        const int64_t k1 = (k + 1) % 3;
+                        int32_t qu0 = DevRoundClampedI32(
+                                uvs_ptr[6 * f + 2 * k] * kQuantScale);
+                        int32_t qv0 = DevRoundClampedI32(
+                                uvs_ptr[6 * f + 2 * k + 1] * kQuantScale);
+                        int32_t qu1 = DevRoundClampedI32(
+                                uvs_ptr[6 * f + 2 * k1] * kQuantScale);
+                        int32_t qv1 = DevRoundClampedI32(
+                                uvs_ptr[6 * f + 2 * k1 + 1] * kQuantScale);
+                        if (qu1 < qu0 || (qu1 == qu0 && qv1 < qv0)) {
+                            const int32_t tu = qu0, tv = qv0;
+                            qu0 = qu1;
+                            qv0 = qv1;
+                            qu1 = tu;
+                            qv1 = tv;
+                        }
+                        qe_ptr[4 * c] = qu0;
+                        qe_ptr[4 * c + 1] = qv0;
+                        qe_ptr[4 * c + 2] = qu1;
+                        qe_ptr[4 * c + 3] = qv1;
+                        keys_ptr[c] = HashUVEdge(qu0, qv0, qu1, qv1);
+                        vals_ptr[c] = static_cast<int32_t>(c);
+                    });
+
+            SortPairsUint64Int32(device, keys_ptr, vals_ptr, num_corners);
+
+            core::Tensor uf_u({num_corners}, core::Int32, device);
+            core::Tensor uf_v({num_corners}, core::Int32, device);
+            int32_t* uf_u_ptr = uf_u.GetDataPtr<int32_t>();
+            int32_t* uf_v_ptr = uf_v.GetDataPtr<int32_t>();
+            core::ParallelFor(
+                    device, num_corners, [=] OPEN3D_DEVICE(int64_t i) {
+                        uf_u_ptr[i] = -1;
+                        uf_v_ptr[i] = -1;
+                        if (i == 0 || keys_ptr[i] != keys_ptr[i - 1]) return;
+                        const int32_t c0 = vals_ptr[i - 1];
+                        const int32_t c1 = vals_ptr[i];
+                        if (qe_ptr[4 * c0] == qe_ptr[4 * c1] &&
+                            qe_ptr[4 * c0 + 1] == qe_ptr[4 * c1 + 1] &&
+                            qe_ptr[4 * c0 + 2] == qe_ptr[4 * c1 + 2] &&
+                            qe_ptr[4 * c0 + 3] == qe_ptr[4 * c1 + 3]) {
+                            const int32_t f0 = c0 / 3;
+                            const int32_t f1 = c1 / 3;
+                            if (f0 != f1) {
+                                uf_u_ptr[i] = f0;
+                                uf_v_ptr[i] = f1;
+                            }
+                        }
+                    });
+
+            core::Tensor uf_state({num_tris}, core::UInt32, device);
+            uint32_t* state_ptr = uf_state.GetDataPtr<uint32_t>();
+            SolveSignedUnionFind<false>(device, state_ptr, num_tris, uf_u_ptr,
+                                        uf_v_ptr, nullptr, num_corners);
+            core::Tensor is_root({num_tris}, core::Int32, device);
+            int32_t* ir_ptr = is_root.GetDataPtr<int32_t>();
+            core::ParallelFor(device, num_tris, [=] OPEN3D_DEVICE(int64_t f) {
+                ir_ptr[f] = ((state_ptr[f] >> 1) == static_cast<uint32_t>(f))
+                                    ? 1
+                                    : 0;
+            });
+            res.num_uv_charts = static_cast<int64_t>(
+                    is_root.Sum({0}).Item<int32_t>());
+        }
+    }
+
+    // 2. Degenerate UV faces.
+    if (need_degenerate_uv_faces) {
+        core::Tensor deg_count = core::Tensor::Zeros({1}, core::Int32, device);
+        int32_t* deg_ptr = deg_count.GetDataPtr<int32_t>();
+        const int64_t num_chunks = (num_tris + kChunk - 1) / kChunk;
+        core::ParallelFor(device, num_chunks, [=] OPEN3D_DEVICE(int64_t ch) {
+            const int64_t begin = ch * kChunk;
+            const int64_t end = DevMin(begin + kChunk, num_tris);
+            int32_t local = 0;
+            for (int64_t f = begin; f < end; ++f) {
+                const double u0 = uvs_ptr[6 * f], v0 = uvs_ptr[6 * f + 1];
+                const double u1 = uvs_ptr[6 * f + 2], v1 = uvs_ptr[6 * f + 3];
+                const double u2 = uvs_ptr[6 * f + 4], v2 = uvs_ptr[6 * f + 5];
+                const double uv_area =
+                        0.5 * DevAbs((u1 - u0) * (v2 - v0) -
+                                     (u2 - u0) * (v1 - v0));
+                if (uv_area <= area_eps) local += 1;
+            }
+            if (local > 0) AtomicFetchAddI32(deg_ptr, local);
+        });
+        res.num_degenerate_uv_faces =
+                static_cast<int64_t>(deg_count.Item<int32_t>());
+    }
+
+    // 3. Texel density statistics (mean, CV, p95/p05 ratio).
+    if (need_texel_density) {
+        core::Tensor verts_f64 = vertices.To(core::Float64).Contiguous();
+        core::Tensor tris_i32 = triangles.To(core::Int32).Contiguous();
+        const double* verts_ptr = verts_f64.GetDataPtr<double>();
+        const int32_t* tris_ptr = tris_i32.GetDataPtr<int32_t>();
+        const double tsz = static_cast<double>(tex_size);
+
+        core::Tensor density({num_tris}, core::Float64, device);
+        core::Tensor valid_flag({num_tris}, core::Int32, device);
+        double* den_ptr = density.GetDataPtr<double>();
+        int32_t* vf_ptr = valid_flag.GetDataPtr<int32_t>();
+
+        core::ParallelFor(device, num_tris, [=] OPEN3D_DEVICE(int64_t f) {
+            const double u0 = uvs_ptr[6 * f], v0 = uvs_ptr[6 * f + 1];
+            const double u1 = uvs_ptr[6 * f + 2], v1 = uvs_ptr[6 * f + 3];
+            const double u2 = uvs_ptr[6 * f + 4], v2 = uvs_ptr[6 * f + 5];
+            const double uv_area =
+                    0.5 *
+                    DevAbs((u1 - u0) * (v2 - v0) - (u2 - u0) * (v1 - v0));
+
+            const double* p0 = verts_ptr + 3 * tris_ptr[3 * f];
+            const double* p1 = verts_ptr + 3 * tris_ptr[3 * f + 1];
+            const double* p2 = verts_ptr + 3 * tris_ptr[3 * f + 2];
+            const double e1x = p1[0] - p0[0], e1y = p1[1] - p0[1],
+                         e1z = p1[2] - p0[2];
+            const double e2x = p2[0] - p0[0], e2y = p2[1] - p0[1],
+                         e2z = p2[2] - p0[2];
+            const double cx = e1y * e2z - e1z * e2y;
+            const double cy = e1z * e2x - e1x * e2z;
+            const double cz = e1x * e2y - e1y * e2x;
+            const double world_area = 0.5 * sqrt(cx * cx + cy * cy + cz * cz);
+
+            if (uv_area > area_eps && world_area > area_eps) {
+                den_ptr[f] = sqrt(uv_area / world_area) * tsz;
+                vf_ptr[f] = 1;
+            } else {
+                den_ptr[f] = 0.0;
+                vf_ptr[f] = 0;
+            }
+        });
+
+        core::Tensor offsets({num_tris}, core::Int32, device);
+        int32_t* off_out = offsets.GetDataPtr<int32_t>();
+        const int64_t num_valid =
+                ExclusiveScanInt32(device, vf_ptr, off_out, num_tris);
+        if (num_valid > 0) {
+            core::Tensor valid_d({num_valid}, core::Float64, device);
+            core::Tensor sort_keys({num_valid}, core::UInt64, device);
+            core::Tensor dummy_vals({num_valid}, core::Int32, device);
+            double* vd_ptr = valid_d.GetDataPtr<double>();
+            uint64_t* sk_ptr = sort_keys.GetDataPtr<uint64_t>();
+            int32_t* dv_ptr = dummy_vals.GetDataPtr<int32_t>();
+
+            core::ParallelFor(device, num_tris, [=] OPEN3D_DEVICE(int64_t f) {
+                if (vf_ptr[f] != 0) {
+                    const int32_t dst = off_out[f];
+                    const double d = den_ptr[f];
+                    vd_ptr[dst] = d;
+                    sk_ptr[dst] = DoubleToOrderedU64NonNeg(d);
+                    dv_ptr[dst] = 0;
+                }
+            });
+
+            const double mean = valid_d.Mean({0}).Item<double>();
+            core::Tensor centered = valid_d - mean;
+            const double var = (centered * centered).Mean({0}).Item<double>();
+            const double cv =
+                    mean > 0.0 ? std::sqrt(std::max(0.0, var)) / mean : 0.0;
+
+            SortPairsUint64Int32(device, sk_ptr, dv_ptr, num_valid);
+            const int64_t idx05 = std::min(
+                    num_valid - 1,
+                    static_cast<int64_t>(std::max(
+                            0.0, std::ceil(0.05 * num_valid) - 1.0)));
+            const int64_t idx95 = std::min(
+                    num_valid - 1,
+                    static_cast<int64_t>(std::max(
+                            0.0, std::ceil(0.95 * num_valid) - 1.0)));
+            const double p05 = OrderedU64NonNegToDouble(
+                    sort_keys.Slice(0, idx05, idx05 + 1).Item<uint64_t>());
+            const double p95 = OrderedU64NonNegToDouble(
+                    sort_keys.Slice(0, idx95, idx95 + 1).Item<uint64_t>());
+
+            res.texel_density_mean = mean;
+            res.texel_density_cv = cv;
+            res.texel_density_p95_p05_ratio = (p05 > 0.0) ? (p95 / p05) : 0.0;
+        }
+    }
+
+    // 4. Atlas utilization and UV overlap ratio (lazy single raster pass with
+    // CCW + top-left fill rule so shared edges do not double-count).
+    if (need_raster) {
+        const int64_t ts = static_cast<int64_t>(tex_size);
+        core::Tensor hit_count =
+                core::Tensor::Zeros({ts, ts}, core::Int32, device);
+        int32_t* hit_ptr = hit_count.GetDataPtr<int32_t>();
+        const double tsz = static_cast<double>(tex_size);
+
+        core::ParallelFor(device, num_tris, [=] OPEN3D_DEVICE(int64_t f) {
+            double x0 = uvs_ptr[6 * f] * tsz;
+            double y0 = uvs_ptr[6 * f + 1] * tsz;
+            double x1 = uvs_ptr[6 * f + 2] * tsz;
+            double y1 = uvs_ptr[6 * f + 3] * tsz;
+            double x2 = uvs_ptr[6 * f + 4] * tsz;
+            double y2 = uvs_ptr[6 * f + 5] * tsz;
+
+            double det = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+            if (DevAbs(det) <= 1e-18) return;
+            if (det < 0.0) {
+                const double tx = x1, ty = y1;
+                x1 = x2;
+                y1 = y2;
+                x2 = tx;
+                y2 = ty;
+            }
+
+            const double min_xf = x0 < x1 ? (x0 < x2 ? x0 : x2)
+                                          : (x1 < x2 ? x1 : x2);
+            const double max_xf = x0 > x1 ? (x0 > x2 ? x0 : x2)
+                                          : (x1 > x2 ? x1 : x2);
+            const double min_yf = y0 < y1 ? (y0 < y2 ? y0 : y2)
+                                          : (y1 < y2 ? y1 : y2);
+            const double max_yf = y0 > y1 ? (y0 > y2 ? y0 : y2)
+                                          : (y1 > y2 ? y1 : y2);
+
+            int64_t min_x = static_cast<int64_t>(floor(min_xf));
+            int64_t max_x = static_cast<int64_t>(ceil(max_xf));
+            int64_t min_y = static_cast<int64_t>(floor(min_yf));
+            int64_t max_y = static_cast<int64_t>(ceil(max_yf));
+            if (min_x < 0) min_x = 0;
+            if (min_y < 0) min_y = 0;
+            if (max_x >= ts) max_x = ts - 1;
+            if (max_y >= ts) max_y = ts - 1;
+            if (min_x > max_x || min_y > max_y) return;
+
+            const double dx01 = x1 - x0, dy01 = y1 - y0;
+            const double dx12 = x2 - x1, dy12 = y2 - y1;
+            const double dx20 = x0 - x2, dy20 = y0 - y2;
+            const bool tl01 = (dy01 > 0.0) || (dy01 == 0.0 && dx01 < 0.0);
+            const bool tl12 = (dy12 > 0.0) || (dy12 == 0.0 && dx12 < 0.0);
+            const bool tl20 = (dy20 > 0.0) || (dy20 == 0.0 && dx20 < 0.0);
+
+            for (int64_t ty = min_y; ty <= max_y; ++ty) {
+                const double py = static_cast<double>(ty) + 0.5;
+                for (int64_t tx = min_x; tx <= max_x; ++tx) {
+                    const double px = static_cast<double>(tx) + 0.5;
+                    const double e0 = dx01 * (py - y0) - dy01 * (px - x0);
+                    const double e1 = dx12 * (py - y1) - dy12 * (px - x1);
+                    const double e2 = dx20 * (py - y2) - dy20 * (px - x2);
+                    if (((e0 > 0.0) || (e0 == 0.0 && tl01)) &&
+                        ((e1 > 0.0) || (e1 == 0.0 && tl12)) &&
+                        ((e2 > 0.0) || (e2 == 0.0 && tl20))) {
+                        AtomicFetchAddI32(&hit_ptr[ty * ts + tx], 1);
+                    }
+                }
+            }
+        });
+
+        const int64_t num_texels = ts * ts;
+        core::Tensor cov_ovl = core::Tensor::Zeros({2}, core::Int32, device);
+        int32_t* co_ptr = cov_ovl.GetDataPtr<int32_t>();
+        const int64_t num_chunks = (num_texels + kChunk - 1) / kChunk;
+        core::ParallelFor(device, num_chunks, [=] OPEN3D_DEVICE(int64_t ch) {
+            const int64_t begin = ch * kChunk;
+            const int64_t end = DevMin(begin + kChunk, num_texels);
+            int32_t local_cov = 0;
+            int32_t local_ovl = 0;
+            for (int64_t i = begin; i < end; ++i) {
+                const int32_t c = hit_ptr[i];
+                if (c > 0) local_cov += 1;
+                if (c > 1) local_ovl += 1;
+            }
+            if (local_cov > 0) AtomicFetchAddI32(&co_ptr[0], local_cov);
+            if (local_ovl > 0) AtomicFetchAddI32(&co_ptr[1], local_ovl);
+        });
+        core::Tensor co_cpu = cov_ovl.To(core::Device()).Contiguous();
+        const int32_t* cp = co_cpu.GetDataPtr<int32_t>();
+        const int64_t covered = static_cast<int64_t>(cp[0]);
+        const int64_t overlapped = static_cast<int64_t>(cp[1]);
+        res.atlas_utilization =
+                static_cast<double>(covered) / static_cast<double>(num_texels);
+        res.uv_overlap_ratio = covered > 0
+                                       ? static_cast<double>(overlapped) /
+                                                 static_cast<double>(covered)
+                                       : 0.0;
+    }
+
+    return res;
+}
+
 }  // namespace impl
 }  // namespace
 
@@ -2417,6 +3736,65 @@ void TMESH_FN(ComputeVertexNormalsCrease)(const core::Tensor& vertices,
     impl::ComputeVertexNormalsCreaseImpl(vertices, triangles, crease_angle_deg,
                                          new_triangles, vertex_gather_indices,
                                          vertex_normals);
+}
+
+TopologyMetricsResult TMESH_FN(ComputeTopologyMetrics)(
+        const core::Tensor& vertices,
+        const core::Tensor& triangles,
+        bool need_non_manifold_edges,
+        bool need_boundary_edges,
+        bool need_non_manifold_vertices,
+        bool need_degenerate_faces,
+        bool need_connected_components,
+        bool need_flipped_winding_faces,
+        bool need_is_orientable,
+        double area_eps,
+        const core::Tensor& ref_face_normals) {
+    return impl::ComputeTopologyMetricsImpl(
+            vertices, triangles, need_non_manifold_edges, need_boundary_edges,
+            need_non_manifold_vertices, need_degenerate_faces,
+            need_connected_components, need_flipped_winding_faces,
+            need_is_orientable, area_eps, ref_face_normals);
+}
+
+void TMESH_FN(ExtractEdgeRays)(const core::Tensor& vertices,
+                               const core::Tensor& triangles,
+                               core::Tensor& edge_rays,
+                               core::Tensor& edge2corner_offsets,
+                               core::Tensor& edge2corner_val) {
+    impl::ExtractEdgeRaysImpl(vertices, triangles, edge_rays,
+                              edge2corner_offsets, edge2corner_val);
+}
+
+core::Tensor TMESH_FN(FilterSelfIntersections)(
+        const core::Tensor& vertices,
+        const core::Tensor& triangles,
+        const core::Tensor& edge2corner_offsets,
+        const core::Tensor& edge2corner_val,
+        const core::Tensor& ray_ids,
+        const core::Tensor& primitive_ids,
+        const core::Tensor& t_hit,
+        bool first_only) {
+    return impl::FilterSelfIntersectionsImpl(
+            vertices, triangles, edge2corner_offsets, edge2corner_val, ray_ids,
+            primitive_ids, t_hit, first_only);
+}
+
+UVAtlasMetricsResult TMESH_FN(ComputeUVAtlasMetrics)(
+        const core::Tensor& vertices,
+        const core::Tensor& triangles,
+        const core::Tensor& texture_uvs,
+        const core::Tensor& chart_ids,
+        bool need_num_charts,
+        bool need_raster,
+        bool need_texel_density,
+        bool need_degenerate_uv_faces,
+        size_t tex_size,
+        double area_eps) {
+    return impl::ComputeUVAtlasMetricsImpl(
+            vertices, triangles, texture_uvs, chart_ids, need_num_charts,
+            need_raster, need_texel_density, need_degenerate_uv_faces, tex_size,
+            area_eps);
 }
 
 #undef TMESH_FN
