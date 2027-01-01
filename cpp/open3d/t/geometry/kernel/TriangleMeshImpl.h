@@ -774,18 +774,18 @@ inline void SolveSignedUnionFind(const core::Device& device,
                                 : 0u;
                 const uint32_t new_par = HAS_PARITY ? ((pu ^ pv ^ rel) & 1u) : 0u;
                 const uint32_t target = (ru << 1) | new_par;
+                bool did_change = false;
                 if constexpr (!HAS_PARITY) {
                     const uint32_t prev =
                             AtomicFetchMinU32(&state_ptr[rv], target);
-                    if (target < prev) {
-                        AtomicSetFlagI32(changed_ptr);
-                    }
+                    did_change = (target < prev);
                 } else {
                     const uint32_t expected = rv << 1;
-                    if (AtomicCASU32(&state_ptr[rv], expected, target) ==
-                        expected) {
-                        AtomicSetFlagI32(changed_ptr);
-                    }
+                    did_change = (AtomicCASU32(&state_ptr[rv], expected,
+                                               target) == expected);
+                }
+                if (did_change) {
+                    AtomicSetFlagI32(changed_ptr);
                 }
             }
         });
