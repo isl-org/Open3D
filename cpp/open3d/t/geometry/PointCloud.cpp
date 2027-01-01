@@ -1841,15 +1841,8 @@ core::Tensor PointCloud::ComputeMetrics(const PointCloud& pcd2,
                     "Metric::NormalConsistency requires point normals on both "
                     "point clouds.");
         }
-        auto normalize_rows = [](const core::Tensor& n) {
-            core::Tensor nf = n.To(core::Device("CPU:0"), core::Float32)
-                                      .Contiguous();
-            core::Tensor norms =
-                    (nf * nf).Sum({-1}, true).Sqrt().Clip_(1e-12f, INFINITY);
-            return nf / norms;
-        };
-        core::Tensor n1 = normalize_rows(GetPointNormals());
-        core::Tensor n2 = normalize_rows(pcd2.GetPointNormals());
+        core::Tensor n1 = NormalizeNormalRows(GetPointNormals());
+        core::Tensor n2 = NormalizeNormalRows(pcd2.GetPointNormals());
         core::Tensor idx12 = indices12.Reshape({-1}).To(core::Int64);
         core::Tensor idx21 = indices21.Reshape({-1}).To(core::Int64);
         core::Tensor nn_n2 = n2.IndexGet({idx12});

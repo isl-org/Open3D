@@ -2335,8 +2335,9 @@ inline void ComputeVertexNormalsCreaseImpl(
 OPEN3D_HOST_DEVICE inline double DevAbs(double x) { return x < 0.0 ? -x : x; }
 
 OPEN3D_HOST_DEVICE inline int32_t DevRoundClampedI32(double x) {
+    // Handles NaN safely (returns 0) and clamps values outside [-1e9, 1e9].
+    if (!(x > -1e9)) return (x <= -1e9) ? -1000000000 : 0;
     if (x >= 1e9) return 1000000000;
-    if (x <= -1e9) return -1000000000;
     return static_cast<int32_t>(floor(x + 0.5));
 }
 
@@ -3382,6 +3383,8 @@ inline UVAtlasMetricsResult ComputeUVAtlasMetricsImpl(
             uint64_t* keys_ptr = keys.GetDataPtr<uint64_t>();
             int32_t* vals_ptr = vals.GetDataPtr<int32_t>();
 
+            // Quantizes UV coordinates at 1e-6 resolution; values outside
+            // [-1000, 1000] are clamped by DevRoundClampedI32.
             constexpr double kQuantScale = 1e6;
             core::ParallelFor(
                     device, num_corners, [=] OPEN3D_DEVICE(int64_t c) {
@@ -3469,7 +3472,7 @@ inline UVAtlasMetricsResult ComputeUVAtlasMetricsImpl(
                 const double uv_area =
                         0.5 * DevAbs((u1 - u0) * (v2 - v0) -
                                      (u2 - u0) * (v1 - v0));
-                if (uv_area <= area_eps) local += 1;
+                if (!(uv_area > area_eps)) local += 1;  // Treats NaN as degenerate.
             }
             if (local > 0) AtomicFetchAddI32(deg_ptr, local);
         });
@@ -3617,6 +3620,10 @@ inline UVAtlasMetricsResult ComputeUVAtlasMetricsImpl(
             if (max_y >= ts) max_y = ts - 1;
             if (min_x > max_x || min_y > max_y) return;
 
+            // Edge tie-breaking rule in +Y-up UV space: includes edges with
+            // dy > 0 or horizontal edges with dx < 0 (top-right in +Y-up,
+            // equivalent to top-left in +Y-down) so opposite directed shared
+            // edges are claimed by exactly one adjacent triangle.
             const double dx01 = x1 - x0, dy01 = y1 - y0;
             const double dx12 = x2 - x1, dy12 = y2 - y1;
             const double dx20 = x0 - x2, dy20 = y0 - y2;

@@ -832,7 +832,13 @@ Example:
                    "metrics"_a, "params"_a,
                    R"(Compute various metrics between two point clouds.
 
-Currently, Chamfer distance, Hausdorff distance and F-Score `[Knapitsch2017] <../tutorial/reference.html#Knapitsch2017>`_ are supported.
+Currently, Chamfer distance, Hausdorff distance, F-Score
+`[Knapitsch2017] <../tutorial/reference.html#Knapitsch2017>`_, and Normal
+Consistency `[Mescheder2019] <../tutorial/reference.html#Mescheder2019>`_ are
+supported. ``Metric.NormalConsistency`` requires point normals on both point
+clouds. Optional ``params.percentiles`` values in ``(0, 100]`` append
+percentile metrics after the base value for ``ChamferDistance`` and
+``HausdorffDistance``.
 The Chamfer distance is the sum of the mean distance to the nearest neighbor
 from the points of the first point cloud to the second point cloud. The F-Score
 at a fixed threshold radius is the harmonic mean of the Precision and Recall.

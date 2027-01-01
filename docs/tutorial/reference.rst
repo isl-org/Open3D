@@ -20,6 +20,8 @@ Reference
 .. [Knapitsch2017] A. Knapitsch and J. Park and Q. Zhou and V. Koltun: Tanks and Temples: Benchmarking Large-Scale Scene Reconstruction, ACM Transactions on Graphics, vol 36 (4), 2017
 .. [Loop1987] C. Loop: Smooth Subdivision Surfaces Based on Triangles, M.S. Mathematics thesis, University of Utah, 1987
 .. [LorensenAndCline1987] W. E. Lorensen and H. E. Cline, Marching cubes: A high resolution 3d surface construction algorithm, ACM Computer Graphics, 1987
+.. [Mescheder2019] L. Mescheder, M. Oechsle, M. Niemeyer, S. Nowozin, and A. Geiger, Occupancy Networks: Learning 3D Reconstruction in Function Space, CVPR, 2019
+.. [Moller1997] T. Möller, A Fast Triangle-Triangle Intersection Test, Journal of Graphics Tools, 2(2), 25-30, 1997
 .. [Newcombe2011] R. A. Newcombe, S. Izadi, O. Hilliges, D. Molyneaux, D. Kim, A. J. Davison, P. Kohli, J. Shotton, S. Hodges, and A. Fitzgibbon. KinectFusion: Real-time dense surface mapping and tracking. In ISMAR, 2011.
 .. [Pauly2001] M. Pauly, R. Keiser, L. Kobbelt, and M. Gross, Spectral processing of point-sampled geometry, Proceedings of SIGGRAPH, 2001
 .. [Park2017] J. Park, Q.-Y. Zhou, and V. Koltun, Colored Point Cloud Registration Revisited, ICCV, 2017.

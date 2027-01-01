@@ -1220,7 +1220,8 @@ public:
     /// \param area_eps Threshold for degenerate faces (area <= area_eps).
     /// \param ref_face_normals Optional reference face normals of shape {F, 3}
     /// for FlippedWindingFaces. When omitted, flips are counted against each
-    /// connected component's majority winding parity.
+    /// connected component's majority winding parity (which is arbitrary on
+    /// non-orientable meshes).
     TopologyMetrics ComputeTopologyMetrics(
             std::vector<TopologyMetric> metrics = {TopologyMetric::All},
             double area_eps = 1e-14,
@@ -1244,9 +1245,9 @@ public:
 
     /// Returns true if any pair of non-adjacent triangles (sharing no vertex
     /// index) intersects. Uses edge-ray RaycastingScene::ListIntersections
-    /// broadphase and Möller's triangle-triangle intersection test (Möller,
-    /// "A Fast Triangle-Triangle Intersection Test", JGT 2(2), 1997) on CPU and
-    /// SYCL.
+    /// broadphase and Möller's triangle-triangle intersection test <a
+    /// href="../tutorial/reference.html#Moller1997">[[Moller1997]]</a> on CPU
+    /// and SYCL.
     ///
     /// \note On CUDA, RaycastingScene is not yet supported and this method
     /// raises an error rather than falling back silently; call
@@ -1260,9 +1261,9 @@ public:
     /// Returns sorted, deduplicated pairs {f0, f1} (f0 < f1) of intersecting
     /// non-adjacent triangles as a tensor of shape {K, 2} matching the
     /// triangle index dtype. Uses edge-ray RaycastingScene::ListIntersections
-    /// broadphase and Möller's triangle-triangle intersection test (Möller,
-    /// "A Fast Triangle-Triangle Intersection Test", JGT 2(2), 1997) on CPU and
-    /// SYCL.
+    /// broadphase and Möller's triangle-triangle intersection test <a
+    /// href="../tutorial/reference.html#Moller1997">[[Moller1997]]</a> on CPU
+    /// and SYCL.
     ///
     /// \note On CUDA, RaycastingScene is not yet supported and this method
     /// raises an error rather than falling back silently; call
@@ -1284,8 +1285,10 @@ public:
 
     /// Computes requested UV atlas quality metrics lazily on CPU, CUDA, or
     /// SYCL. Requires the "texture_uvs" triangle attribute of shape {N, 3, 2}.
-    /// UV rasterization (into a tex_size x tex_size buffer) runs only when
-    /// AtlasUtilization, UVOverlapRatio, or All is requested.
+    /// UV rasterization (into a tex_size x tex_size buffer, max tex_size 46340)
+    /// runs only when AtlasUtilization, UVOverlapRatio, or All is requested.
+    /// When "chart_ids" (integer dtype) is absent, chart connectivity uses UV
+    /// edges quantized at 1e-6 (clamped outside [-1000, 1000]).
     ///
     /// \param metrics List of UVAtlasMetric flags to compute.
     /// \param tex_size Rasterization resolution for utilization and overlap.
@@ -1311,9 +1314,9 @@ public:
     /// casting for distance computations between a sampled point cloud and a
     /// triangle mesh. Currently, Chamfer distance, Hausdorff distance, F-Score
     /// <a href="../tutorial/reference.html#Knapitsch2017">[[Knapitsch2017]]</a>,
-    /// and Normal Consistency (Mescheder et al., "Occupancy Networks: Learning
-    /// 3D Reconstruction in Function Space", CVPR 2019) are supported. The
-    /// Chamfer distance is the sum of the mean distance to
+    /// and Normal Consistency <a
+    /// href="../tutorial/reference.html#Mescheder2019">[[Mescheder2019]]</a>
+    /// are supported. The Chamfer distance is the sum of the mean distance to
     /// the nearest neighbor from the sampled surface points of the first mesh
     /// to the second mesh and vice versa. The F-Score at a fixed threshold
     /// radius is the harmonic mean of the Precision and Recall. Recall is the
@@ -1337,7 +1340,9 @@ public:
     ///  R(X,Y|d)}
     /// \f}
 
-    /// As a side effect, the triangle areas are saved in the "areas" attribute.
+    /// As a side effect, the triangle areas are saved in the "areas" attribute
+    /// (and "triangle_normals" when Metric::NormalConsistency is requested and
+    /// the mesh is already on CPU).
     /// \param mesh2 Other point cloud to compare with.
     /// \param metrics List of Metric s to compute. Multiple metrics can be
     /// computed at once for efficiency.

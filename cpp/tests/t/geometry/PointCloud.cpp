@@ -1674,19 +1674,26 @@ TEST(PointCloudMetrics, NormalConsistencyAndPercentiles) {
             {t::geometry::Metric::ChamferDistance,
              t::geometry::Metric::HausdorffDistance},
             params_pct);
+    // 8 vertices shifted by (0, 0.1, 0.1, 0.1, 0.1*sqrt(2), 0.1*sqrt(2),
+    // 0.1*sqrt(2), 0.1*sqrt(3)): p50 = 0.1 (idx 3), p100 = 0.1*sqrt(3).
     ASSERT_EQ(m_pct.GetLength(), 6);
     auto v = m_pct.ToFlatVector<float>();
     EXPECT_NEAR(v[0], m_default[0].Item<float>(), 1e-5f);  // CD mean
+    EXPECT_NEAR(v[1], 0.2f, 1e-5f);                        // CD p50
+    EXPECT_NEAR(v[2], 2.0f * v[3], 1e-5f);                 // CD p100 == 2*max
     EXPECT_NEAR(v[3], m_default[1].Item<float>(), 1e-5f);  // HD max
+    EXPECT_NEAR(v[4], 0.1f, 1e-5f);                        // HD p50
     EXPECT_NEAR(v[5], v[3], 1e-5f);                        // HD p100 == max
 
-    // Invalid percentile throws.
-    t::geometry::MetricParameters bad_pct;
-    bad_pct.percentiles = {0.0f};
-    EXPECT_ANY_THROW(pcd1.ComputeMetrics(
-            pcd2, {t::geometry::Metric::HausdorffDistance}, bad_pct));
+    // Invalid percentiles (<=0, >100, NaN) throw.
+    for (float bad : {0.0f, 100.1f, std::numeric_limits<float>::quiet_NaN()}) {
+        t::geometry::MetricParameters bad_pct;
+        bad_pct.percentiles = {bad};
+        EXPECT_ANY_THROW(pcd1.ComputeMetrics(
+                pcd2, {t::geometry::Metric::HausdorffDistance}, bad_pct));
+    }
 
-    // NormalConsistency: 1.0 on identical normals, < 1.0 on orthogonal/mixed.
+    // NormalConsistency: 1.0 on identical/antiparallel normals, 0.0 orthogonal.
     core::Tensor n_z = core::Tensor::Init<float>({{0, 0, 1},
                                                   {0, 0, 1},
                                                   {0, 0, 1},
@@ -1700,6 +1707,11 @@ TEST(PointCloudMetrics, NormalConsistencyAndPercentiles) {
     auto nc_same = pcd1.ComputeMetrics(
             pcd2, {t::geometry::Metric::NormalConsistency});
     EXPECT_NEAR(nc_same[0].Item<float>(), 1.0f, 1e-5f);
+
+    pcd2.SetPointNormals(-n_z);
+    auto nc_anti = pcd1.ComputeMetrics(
+            pcd2, {t::geometry::Metric::NormalConsistency});
+    EXPECT_NEAR(nc_anti[0].Item<float>(), 1.0f, 1e-5f);
 
     core::Tensor n_x = core::Tensor::Init<float>({{1, 0, 0},
                                                   {1, 0, 0},

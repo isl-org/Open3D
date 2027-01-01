@@ -2061,6 +2061,52 @@ TEST_P(TriangleMeshPermuteDevices, ComputeTopologyMetricsAndWrappers) {
     auto m_bt = bt_mesh.ComputeTopologyMetrics(
             {t::geometry::TopologyMetric::NonManifoldVertices});
     EXPECT_EQ(*m_bt.num_non_manifold_vertices, 1);
+
+    // ref_face_normals: valid match (0 flips), inverted (12 flips), wrong
+    // shape throws.
+    box.ComputeTriangleNormals();
+    core::Tensor box_fn = box.GetTriangleNormals().Clone();
+    auto m_ref_ok = box.ComputeTopologyMetrics(
+            {t::geometry::TopologyMetric::FlippedWindingFaces}, 1e-14, box_fn);
+    EXPECT_EQ(*m_ref_ok.num_flipped_winding_faces, 0);
+    auto m_ref_inv = box.ComputeTopologyMetrics(
+            {t::geometry::TopologyMetric::FlippedWindingFaces}, 1e-14, -box_fn);
+    EXPECT_EQ(*m_ref_inv.num_flipped_winding_faces, 12);
+    EXPECT_DOUBLE_EQ(*m_ref_inv.flipped_winding_ratio, 1.0);
+    EXPECT_ANY_THROW(box.ComputeTopologyMetrics(
+            {t::geometry::TopologyMetric::FlippedWindingFaces}, 1e-14,
+            box_fn.Reshape({-1})));
+
+    // Two disjoint boxes, 1 flipped face in each -> 2 components, 2 flips.
+    auto box_b = t::geometry::TriangleMesh::CreateBox(
+            1.0, 1.0, 1.0, core::Float32, core::Int32, device);
+    box_b.Translate(core::Tensor(std::vector<float>{5, 0, 0}, {3},
+                                 core::Float32, device));
+    core::Tensor two_v =
+            box.GetVertexPositions().Append(box_b.GetVertexPositions(), 0);
+    core::Tensor t_b_cpu =
+            box_b.GetTriangleIndices().To(core::Device()).Contiguous();
+    std::swap(t_b_cpu.GetDataPtr<int32_t>()[1],
+              t_b_cpu.GetDataPtr<int32_t>()[2]);
+    core::Tensor two_t =
+            tris_cpu.To(device).Append(t_b_cpu.To(device) + 8, 0);
+    t::geometry::TriangleMesh two_boxes(two_v, two_t);
+    auto m_two = two_boxes.ComputeTopologyMetrics(
+            {t::geometry::TopologyMetric::ConnectedComponents,
+             t::geometry::TopologyMetric::FlippedWindingFaces});
+    EXPECT_EQ(*m_two.num_connected_components, 2);
+    EXPECT_EQ(*m_two.num_flipped_winding_faces, 2);
+
+    // Degenerate face count (1 valid + 1 collinear triangle).
+    core::Tensor deg_v(
+            std::vector<float>{0, 0, 0, 1, 0, 0, 0, 1, 0, 2, 0, 0}, {4, 3},
+            core::Float32, device);
+    core::Tensor deg_t(std::vector<int32_t>{0, 1, 2, 0, 1, 3}, {2, 3},
+                       core::Int32, device);
+    t::geometry::TriangleMesh deg_mesh(deg_v, deg_t);
+    auto m_deg2 = deg_mesh.ComputeTopologyMetrics(
+            {t::geometry::TopologyMetric::DegenerateFaces});
+    EXPECT_EQ(*m_deg2.num_degenerate_faces, 1);
 }
 
 TEST_P(TriangleMeshPermuteDevices, SelfIntersectingAndWatertight) {
@@ -2167,6 +2213,43 @@ TEST_P(TriangleMeshPermuteDevices, ComputeUVAtlasMetrics) {
             {t::geometry::UVAtlasMetric::All}, 64);
     EXPECT_GT(*m_ov.uv_overlap_ratio, 0.5);
     EXPECT_EQ(*m_ov.num_uv_charts, 2);
+
+    // chart_ids path overrides UV connectivity; float chart_ids rejected.
+    quad.SetTriangleAttr("chart_ids", core::Tensor(std::vector<int32_t>{0, 1},
+                                                   {2}, core::Int32, device));
+    auto m_cid = quad.ComputeUVAtlasMetrics(
+            {t::geometry::UVAtlasMetric::NumCharts}, 64);
+    EXPECT_EQ(*m_cid.num_uv_charts, 2);
+    quad.SetTriangleAttr("chart_ids", core::Tensor(std::vector<float>{0.f, 1.f},
+                                                   {2}, core::Float32, device));
+    EXPECT_ANY_THROW(quad.ComputeUVAtlasMetrics(
+            {t::geometry::UVAtlasMetric::NumCharts}, 64));
+    quad.RemoveTriangleAttr("chart_ids");
+
+    // Validation errors: tex_size == 0, tex_size > 46340, mismatched UV len.
+    EXPECT_ANY_THROW(quad.ComputeUVAtlasMetrics(
+            {t::geometry::UVAtlasMetric::AtlasUtilization}, 0));
+    EXPECT_ANY_THROW(quad.ComputeUVAtlasMetrics(
+            {t::geometry::UVAtlasMetric::AtlasUtilization}, 46341));
+    quad.SetTriangleAttr(
+            "texture_uvs",
+            core::Tensor(std::vector<float>{0, 0, 1, 0, 0, 1}, {1, 3, 2},
+                         core::Float32, device));
+    EXPECT_ANY_THROW(quad.ComputeUVAtlasMetrics(
+            {t::geometry::UVAtlasMetric::TexelDensity}, 64));
+
+    // DegenerateUVFaces counts both zero-area and NaN UV triangles.
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    core::Tensor deg_uv(
+            std::vector<float>{0, 0, 1, 0, 2, 0, qnan, 0, 1, 0, 0, 1},
+            {2, 3, 2}, core::Float32, device);
+    quad.SetTriangleAttr("texture_uvs", deg_uv);
+    auto m_duv = quad.ComputeUVAtlasMetrics(
+            {t::geometry::UVAtlasMetric::DegenerateUVFaces,
+             t::geometry::UVAtlasMetric::AtlasUtilization},
+            64);
+    EXPECT_EQ(*m_duv.num_degenerate_uv_faces, 2);
+    EXPECT_DOUBLE_EQ(*m_duv.atlas_utilization, 0.0);
 }
 
 TEST(TriangleMeshMetrics, NormalConsistencyAndPercentiles) {
@@ -2184,8 +2267,27 @@ TEST(TriangleMeshMetrics, NormalConsistencyAndPercentiles) {
     ASSERT_EQ(m.GetLength(), 7);
     auto v = m.ToFlatVector<float>();
     EXPECT_NEAR(v[0], 0.0f, 1e-3f);  // CD mean
+    EXPECT_NEAR(v[1], 0.0f, 1e-3f);  // CD p95
+    EXPECT_NEAR(v[2], 0.0f, 1e-3f);  // CD p99
     EXPECT_NEAR(v[3], 0.0f, 1e-3f);  // HD max
+    EXPECT_NEAR(v[4], 0.0f, 1e-3f);  // HD p95
+    EXPECT_NEAR(v[5], 0.0f, 1e-3f);  // HD p99
     EXPECT_NEAR(v[6], 1.0f, 1e-2f);  // NC == 1.0 on identical boxes
+
+    // Differing orientations: parallel vs orthogonal planes -> NC < 1.0.
+    core::Tensor p_xy_v(
+            std::vector<float>{0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0}, {4, 3},
+            core::Float32);
+    core::Tensor p_xz_v(
+            std::vector<float>{0, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 1}, {4, 3},
+            core::Float32);
+    core::Tensor pt(std::vector<int32_t>{0, 1, 2, 0, 2, 3}, {2, 3},
+                    core::Int32);
+    t::geometry::TriangleMesh plane_xy(p_xy_v, pt);
+    t::geometry::TriangleMesh plane_xz(p_xz_v, pt);
+    auto m_orth = plane_xy.ComputeMetrics(
+            plane_xz, {t::geometry::Metric::NormalConsistency}, params);
+    EXPECT_NEAR(m_orth[0].Item<float>(), 0.0f, 1e-3f);
 }
 
 }  // namespace tests

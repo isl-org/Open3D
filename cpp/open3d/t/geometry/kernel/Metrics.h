@@ -14,6 +14,10 @@ namespace open3d {
 namespace t {
 namespace geometry {
 
+/// Normalizes rows of a (N, 3) normal tensor to unit length as Float32 on CPU
+/// with a 1e-12 epsilon floor to avoid division by zero.
+core::Tensor NormalizeNormalRows(const core::Tensor& normals);
+
 /// Common code for computing geometry metrics from pairwise point distances.
 /// This function expects Euclidean distances as input and returns the requested
 /// metrics between point clouds / meshes. Optional normal cosine tensors

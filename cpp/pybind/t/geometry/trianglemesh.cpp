@@ -1313,10 +1313,24 @@ Args:
     metrics (Sequence[open3d.t.geometry.TopologyMetric]): Metrics to compute.
     area_eps (float): Threshold for degenerate faces (area <= area_eps).
     ref_face_normals (open3d.core.Tensor, optional): Reference face normals of
-        shape (F, 3) for ``FlippedWindingFaces``.
+        shape (F, 3) for ``FlippedWindingFaces``. When omitted, flips are
+        counted against each component's majority winding parity (arbitrary on
+        non-orientable meshes).
 
 Returns:
-    open3d.t.geometry.TopologyMetrics: Requested topology metrics.)");
+    open3d.t.geometry.TopologyMetrics: Requested topology metrics.
+
+Example::
+
+    import open3d as o3d
+    box = o3d.t.geometry.TriangleMesh.create_box()
+    tm = box.compute_topology_metrics([
+        o3d.t.geometry.TopologyMetric.BoundaryEdges,
+        o3d.t.geometry.TopologyMetric.ConnectedComponents,
+    ])
+    assert tm.num_boundary_edges == 0
+    assert tm.num_connected_components == 1
+    assert tm.num_non_manifold_edges is None)");
 
     triangle_mesh.def("is_edge_manifold", &TriangleMesh::IsEdgeManifold,
                       "allow_boundary_edges"_a = true,
@@ -1352,8 +1366,8 @@ Returns:
             R"(Tests if any pair of non-adjacent triangles intersects.
 
 Uses edge-ray ``RaycastingScene.list_intersections`` broadphase and Möller's
-triangle-triangle intersection test (Möller, "A Fast Triangle-Triangle
-Intersection Test", JGT 2(2), 1997) on CPU and SYCL.
+triangle-triangle intersection test
+`[Moller1997] <../tutorial/reference.html#Moller1997>`_ on CPU and SYCL.
 
 Note:
     On CUDA, ``RaycastingScene`` is not yet supported and this method raises
@@ -1374,8 +1388,8 @@ Returns:
             R"(Returns sorted, deduplicated pairs of intersecting non-adjacent triangles.
 
 Uses edge-ray ``RaycastingScene.list_intersections`` broadphase and Möller's
-triangle-triangle intersection test (Möller, "A Fast Triangle-Triangle
-Intersection Test", JGT 2(2), 1997) on CPU and SYCL.
+triangle-triangle intersection test
+`[Moller1997] <../tutorial/reference.html#Moller1997>`_ on CPU and SYCL.
 
 Note:
     On CUDA, ``RaycastingScene`` is not yet supported and this method raises
@@ -1413,8 +1427,11 @@ Returns:
             R"(Computes requested UV atlas quality metrics lazily on CPU, CUDA, or SYCL.
 
 Requires the ``"texture_uvs"`` triangle attribute of shape (N, 3, 2).
-UV rasterization into a ``tex_size x tex_size`` buffer runs only when
-``AtlasUtilization``, ``UVOverlapRatio``, or ``All`` is requested.
+UV rasterization into a ``tex_size x tex_size`` buffer (max ``tex_size=46340``
+for Int32 texel counters) runs only when ``AtlasUtilization``,
+``UVOverlapRatio``, or ``All`` is requested. When ``"chart_ids"`` (integer
+dtype) is absent, chart connectivity uses UV edges quantized at ``1e-6``
+(clamped outside ``[-1000, 1000]``).
 
 Args:
     metrics (Sequence[open3d.t.geometry.UVAtlasMetric]): Metrics to compute.
@@ -1422,7 +1439,19 @@ Args:
     area_eps (float): Threshold for degenerate UV / world faces.
 
 Returns:
-    open3d.t.geometry.UVAtlasMetrics: Requested UV atlas metrics.)");
+    open3d.t.geometry.UVAtlasMetrics: Requested UV atlas metrics.
+
+Example::
+
+    import open3d as o3d
+    qv = o3d.core.Tensor([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]],
+                         o3d.core.float32)
+    qt = o3d.core.Tensor([[0, 1, 2], [0, 2, 3]], o3d.core.int32)
+    quad = o3d.t.geometry.TriangleMesh(qv, qt)
+    quad.triangle.texture_uvs = o3d.core.Tensor(
+        [[[0, 0], [1, 0], [1, 1]], [[0, 0], [1, 1], [0, 1]]], o3d.core.float32)
+    uvm = quad.compute_uvatlas_metrics([o3d.t.geometry.UVAtlasMetric.All], 64)
+    print(uvm.atlas_utilization, uvm.uv_overlap_ratio))");
 
     triangle_mesh.def(
             "sample_points_uniformly", &TriangleMesh::SamplePointsUniformly,
@@ -1452,10 +1481,10 @@ Example::
 This uses ray casting for distance computations between a sampled point cloud
 and a triangle mesh. Currently, Chamfer distance, Hausdorff distance,
 F-Score `[Knapitsch2017] <../tutorial/reference.html#Knapitsch2017>`_, and
-Normal Consistency (Mescheder et al., "Occupancy Networks: Learning 3D
-Reconstruction in Function Space", CVPR 2019) are supported. Optional
-``params.percentiles`` values in ``(0, 100]`` append percentile metrics after
-the base value for ``ChamferDistance`` and ``HausdorffDistance``.
+Normal Consistency `[Mescheder2019] <../tutorial/reference.html#Mescheder2019>`_
+are supported. Optional ``params.percentiles`` values in ``(0, 100]`` append
+percentile metrics after the base value for ``ChamferDistance`` and
+``HausdorffDistance``.
 The Chamfer distance is the sum of the mean distance to the nearest neighbor from
 the sampled surface points of the first mesh to the second mesh and vice versa.
 The F-Score at the fixed threshold radius is the harmonic mean of the Precision
@@ -1475,7 +1504,9 @@ surface within the threshold radius.
         \text{F-Score: } F(X,Y|d) &= \frac{2 P(X,Y|d) R(X,Y|d)}{P(X,Y|d) + R(X,Y|d)} \\
     \end{align}
 
-As a side effect, the triangle areas are saved in the "areas" attribute.
+As a side effect, the triangle areas are saved in the "areas" attribute (and
+"triangle_normals" when ``Metric.NormalConsistency`` is requested and the mesh
+is already on CPU).
 
 Args:
     mesh2 (t.geometry.TriangleMesh): Other triangle mesh to compare with.

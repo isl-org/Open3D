@@ -2442,6 +2442,12 @@ UVAtlasMetrics TriangleMesh::ComputeUVAtlasMetrics(
     if ((need_raster || need_density) && tex_size == 0) {
         utility::LogError("tex_size must be > 0.");
     }
+    if (need_raster && tex_size > 46340) {
+        utility::LogError(
+                "tex_size ({}) exceeds maximum 46340 for Int32 texel counters "
+                "(tex_size^2 must fit in signed 32-bit integer).",
+                tex_size);
+    }
 
     kernel::trianglemesh::UVAtlasMetricsResult k_res;
     if (uvs.GetLength() > 0) {
@@ -2459,16 +2465,27 @@ UVAtlasMetrics TriangleMesh::ComputeUVAtlasMetrics(
                         uvs.GetLength(), GetTriangleIndices().GetLength());
             }
         }
+        core::Tensor chart_ids({0}, core::Int32, device);
+        if (need_num_charts && HasTriangleAttr("chart_ids")) {
+            chart_ids = GetTriangleAttr("chart_ids").Contiguous();
+            const core::Dtype cid_dt = chart_ids.GetDtype();
+            if (cid_dt != core::Int32 && cid_dt != core::Int64 &&
+                cid_dt != core::UInt32 && cid_dt != core::UInt64 &&
+                cid_dt != core::Int16 && cid_dt != core::UInt16 &&
+                cid_dt != core::Int8 && cid_dt != core::UInt8) {
+                utility::LogError(
+                        "triangle 'chart_ids' must have an integer dtype, got "
+                        "{}.",
+                        cid_dt.ToString());
+            }
+            core::AssertTensorShape(chart_ids, {uvs.GetLength()});
+        }
         core::Tensor verts = need_density ? GetVertexPositions().Contiguous()
                                           : core::Tensor({0, 3}, core::Float32,
                                                          device);
         core::Tensor tris = need_density ? GetTriangleIndices().Contiguous()
                                          : core::Tensor({0, 3}, core::Int32,
                                                         device);
-        core::Tensor chart_ids =
-                (need_num_charts && HasTriangleAttr("chart_ids"))
-                        ? GetTriangleAttr("chart_ids").Contiguous()
-                        : core::Tensor({0}, core::Int32, device);
         if (device.IsCPU()) {
             k_res = kernel::trianglemesh::ComputeUVAtlasMetricsCPU(
                     verts, tris, uvs, chart_ids, need_num_charts, need_raster,
@@ -2619,16 +2636,10 @@ core::Tensor TriangleMesh::ComputeMetrics(const TriangleMesh &mesh2,
         distance12 = (diff12 * diff12).Sum({-1}).Sqrt();
         distance21 = (diff21 * diff21).Sum({-1}).Sqrt();
 
-        auto normalize_rows = [](const core::Tensor &n) {
-            core::Tensor nf = n.To(core::Float32).Contiguous();
-            core::Tensor norms =
-                    (nf * nf).Sum({-1}, true).Sqrt().Clip_(1e-12f, INFINITY);
-            return nf / norms;
-        };
-        core::Tensor n1 = normalize_rows(pcd1.GetPointNormals());
-        core::Tensor n2 = normalize_rows(pcd2.GetPointNormals());
-        core::Tensor nn_n2 = normalize_rows(cp12["primitive_normals"]);
-        core::Tensor nn_n1 = normalize_rows(cp21["primitive_normals"]);
+        core::Tensor n1 = NormalizeNormalRows(pcd1.GetPointNormals());
+        core::Tensor n2 = NormalizeNormalRows(pcd2.GetPointNormals());
+        core::Tensor nn_n2 = NormalizeNormalRows(cp12["primitive_normals"]);
+        core::Tensor nn_n1 = NormalizeNormalRows(cp21["primitive_normals"]);
         normal_cos12 = (n1 * nn_n2).Sum({-1}).Abs();
         normal_cos21 = (n2 * nn_n1).Sum({-1}).Abs();
     } else {

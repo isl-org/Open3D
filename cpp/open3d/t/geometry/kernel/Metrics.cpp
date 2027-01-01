@@ -30,6 +30,14 @@ float ComputePercentile(std::vector<float> &buf, float p) {
 }
 }  // namespace
 
+core::Tensor NormalizeNormalRows(const core::Tensor &normals) {
+    core::Tensor nf =
+            normals.To(core::Device("CPU:0"), core::Float32).Contiguous();
+    core::Tensor norms =
+            (nf * nf).Sum({-1}, true).Sqrt().Clip_(1e-12f, INFINITY);
+    return nf / norms;
+}
+
 core::Tensor ComputeMetricsCommon(core::Tensor distance12,
                                   core::Tensor distance21,
                                   std::vector<Metric> metrics,
